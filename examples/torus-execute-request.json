@@ -1,0 +1,8 @@
+{
+  "request": {
+    "action": "run",
+    "params": {
+      "code": "const V=[], I=[], N=18, M=10, R=1, r=0.3;\nfor (let i=0; i<N; i++) for (let j=0; j<M; j++) {\n  const u=2*Math.PI*i/N, v=2*Math.PI*j/M;\n  V.push([(R+r*Math.cos(v))*Math.cos(u), r*Math.sin(v), (R+r*Math.cos(v))*Math.sin(u)]);\n}\nfor (let i=0; i<N; i++) for (let j=0; j<M; j++) {\n  const a=i*M+j, b=((i+1)%N)*M+j, c=((i+1)%N)*M+(j+1)%M, d=i*M+(j+1)%M;\n  I.push(a,c,b,a,d,c);\n}\nmodel.mesh('Torus', V, I);"
+    }
+  }
+}

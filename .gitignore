@@ -1,0 +1,20 @@
+.gradle/
+.idea/
+local.properties
+**/build/
+*.iml
+
+__pycache__/
+*.pyc
+
+# Local development backups and release records
+.release-manifests/
+*.pre-*
+*.mcp-backup-*
+.v[0-9]*
+*.apk
+*.aab
+*.jks
+*.keystore
+.env
+.env.*
