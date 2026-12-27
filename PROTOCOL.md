@@ -5,9 +5,9 @@
 - 서버는 `127.0.0.1:18777` 단일 워커. MCP `/mcp`는 로컬 터널 전용이며 별도 `X-Blender-Relay-Auth` 비밀 헤더가 필요합니다. **Caddy는 MCP를 절대 프록시하지 않습니다.** 동일 호스트의 다른 프로세스가 포트에 접근할 수 있으므로 이 헤더와 로컬 파일 권한을 유지합니다.
 - 기기 공개 경로는 Caddy에서 `/blender-mcp/pair`, `/blender-mcp/ws`만 각각 서버의 `/pair`, `/ws`로 전달합니다. Android는 HTTPS/WSS만 사용하고 인증서 검증을 유지합니다.
 - `POST /pair` 본문 `{"code":"<일회용 코드>"}`. 관리자가 발급한 20자 코드의 SHA-256과 5분 만료가 DB에 저장됩니다. 성공 시 응답 `{"token":"<256-bit token>"}`을 한 번만 반환하며 서버에는 그 SHA-256만 저장합니다. 최대 16개 기기를 등록할 수 있으며 기존 등록은 유지됩니다. 앱은 토큰을 Android Keystore AES-GCM으로 암호화해 내부 설정에 저장합니다. 페어링 제한은 단일 프로세스 기준 전체 10회/분이며 재시작하면 초기화됩니다.
-- `GET /ws` WebSocket은 `Authorization: Bearer <token>` 필수, 서로 다른 등록 기기는 동시에 연결되며 기기당 연결 하나만 허용됩니다. 취소된 기기는 최대 약 3초 내 연결이 종료되고, 명령 호출에서도 폐기 여부를 재확인합니다. 앱은 전경에서만 자동 연결하며 지수 백오프로 재연결합니다. 네트워크 재연결 시 이전 명령은 재전송하지 않습니다.
+- `GET /ws` WebSocket은 `Authorization: Bearer <token>` 필수, 서로 다른 등록 기기는 동시에 연결되며 기기당 연결 하나만 허용됩니다. 인증에 성공했으나 기존 연결이 남은 경우 409로 재시도를 유도합니다. 거부 응답을 지원하지 않는 서버에서는 WebSocket 종료 코드 1013을 사용합니다. 취소된 기기는 최대 약 3초 내 연결이 종료되고, 명령 호출에서도 폐기 여부를 재확인합니다. 백그라운드 연결 유지가 켜져 있고 서비스 시작에 성공하면 화면을 닫아도 자동 재연결합니다. 재시도 간격은 최대 60초이며 세션 만료 시간은 없습니다. 네트워크 재연결 시 이전 명령은 재전송하지 않습니다.
 - MCP 도구: `get_scene {}`, `create_object {"primitive":"CUBE"|"SPHERE"}`, `delete_object {"object_id":"..."}`, `set_transform {"object_id":"...","position":[x,y,z],"rotation":[x,y,z],"scale":[x,y,z]}`. 기기는 유한한 수와 크기 양수 등을 검증합니다. 각 요청은 40초 기한과 무작위 ID가 있고 응답에 ID가 포함됩니다. 회전은 도입니다.
-- 서버 → 기기: `{"id":"...","deadline_ms":<epoch ms>,"command":"get_scene","params":{}}`. 응답: `{"id":"...","ok":true,"scene":{"version":1,"objects":[]}}` 또는 `{"id":"...","ok":false,"error":"..."}`. ID는 연결 중 최대 256개 기억해 중복 실행을 막습니다. 256개를 넘으면 연결을 닫고 새 연결에서 다시 시작합니다. 요청은 기기당 최대 8개·전체 최대 16개이며 WebSocket은 32 KiB입니다.
+- 서버 → 기기: `{"id":"...","deadline_ms":<epoch ms>,"command":"get_scene","params":{}}`. 응답: `{"id":"...","ok":true,"scene":{"version":1,"objects":[]}}` 또는 `{"id":"...","ok":false,"error":"..."}`. v0.20.3부터 최근 응답 256개와 중복 방지용 요청 ID 최대 4,096개를 별도로 관리합니다. 한도에 도달하면 기한이 지난 ID를 정리하고, 여전히 가득 찬 경우 새 요청에만 too_many_requests를 반환합니다. 요청은 기기당 최대 8개·전체 최대 16개이며 WebSocket은 32 KiB입니다.
 - Android는 메인 스레드에서 실행하고 인증된 원격 삭제는 승인 창 없이 처리하며 실행 취소할 수 있습니다. 시간 초과·응답 유실 시 결과가 불확실할 수 있어 장면을 조회해 확인해야 합니다. 기기 시계가 정확해야 합니다. 큐나 재실행은 없습니다.
 - 각 성공 응답에 장면 메타데이터 전체를 포함합니다. 메쉬·영상은 보내지 않습니다. 큰 장면은 32 KiB 제한에 걸릴 수 있습니다. 재연결 이후의 중복 방지와 동시 편집 충돌 제어는 아직 없습니다.
 
@@ -226,3 +226,61 @@ Oracle 릴레이는 후보 검증 후 v0.10.3을 배포했다. 배포 전 소스
 ## v0.13.1 IPC 한도 갱신 (로컬 후보)
 
 위 v0.13.0 규격에서 결과 상한은 16,777,216 bytes, 청크는 131,072 bytes로 변경한다. 최대 청크 128개, ACK 흐름 제어, 시간 제한, 입력 코드/스냅샷/QuickJS 메모리/정점/인덱스 제한은 동일하다. capability result_bytes=16777216, result_chunk_bytes=131072. 16 MiB는 전송 상한이며 실제 스크립트 생성 가능량은 다른 자원 제한에 따른다.
+
+### 지원 기기에서 단일 정점 편집 (v0.14)
+
+`get_capabilities`의 `android.execute_scripts.vertex_edit`에서 지원 여부를 확인합니다. 정점 인덱스는 0부터 시작합니다. 좌표는 메시 원점 기준 로컬 절대 좌표입니다.
+
+- 조회 `query_scene`에 `{"action":"vertex","params":{"object_id":"OBJECT_ID","vertex_index":0}}`을 보냅니다.
+- 이동 `execute_scripts`에 `{"action":"move_vertex","params":{"object_id":"OBJECT_ID","vertex_index":0,"position":[0,1,0]}}`을 보냅니다. 기기의 원격 스크립트 활성화가 필요합니다.
+- 두 응답은 `object_id`, `vertex_index`, `position`, `vertex_count`를 반환합니다. 저장된 사용자 메시를 대상으로 하며, 이동은 객체 ID와 삼각형 인덱스를 유지합니다. 공유 메시를 쓰는 다른 객체는 기존 형상을 유지합니다.
+
+### MCP 메시 편집과 장면 조명·카메라 (v0.17)
+
+`get_capabilities`의 `android.execute_scripts.scene_details`에서 지원 여부를 확인합니다. 편집에는 Android 앱에서 원격 스크립트 활성화가 필요합니다. 아래 인자는 각 도구의 `request.params`에 넣습니다.
+
+| 도구와 action | 인자 |
+| --- | --- |
+| `query_scene`의 `mesh_detail` | `object_id`. 페이지를 지정하려면 `offset`과 `limit`(1~24)을 함께 전달합니다. 삼각형 인덱스, 세 정점의 인덱스와 로컬 좌표, UV, 적용 재질을 반환합니다. |
+| `execute_scripts`의 `mesh_edit` | 아래 표의 `action`, `object_id`, 추가 인자 |
+| `query_scene`의 `studio` | 빈 객체. 현재 조명과 저장된 카메라를 반환합니다. |
+| `execute_scripts`의 `studio_edit` | `action: "lighting"`과 `lighting: {direction:[x,y,z],color:[r,g,b],intensity,ambient,background:[r,g,b]}` 또는 `action: "camera"`와 `camera: {eye:[x,y,z],target:[x,y,z],fov_degrees}`. 카메라에 `null`을 보내면 저장 구도를 지웁니다. |
+| `capture_viewport`의 `capture` | `view: "saved"`, 선택적으로 `max_dimension`. 저장된 카메라로 촬영합니다. |
+
+| `mesh_edit`의 내부 action | 추가 인자 |
+| --- | --- |
+| `move_face` | `face_index`, `delta:[x,y,z]` |
+| `move_edge` | `face_index`, `edge`(0~2), `delta:[x,y,z]`. 모서리 슬롯은 면의 각 인덱스에서 다음 인덱스로 이어집니다. |
+| `extrude_face` | `face_index`, `distance`. 삼각형을 로컬 법선 방향으로 밀고 옆면을 추가합니다. 원래 면 인덱스는 돌출된 끝면을 가리킵니다. |
+| `face_material` | `face_index`, `material:{baseColor:[r,g,b,a],metallic,roughness,emissive:[r,g,b]}`. `null`이면 객체 기본 재질로 돌아갑니다. |
+| `uv` | `coordinates:{"0":[u,v],"1":[u,v]}`. 키는 정점 인덱스입니다. 값 `null`은 해당 UV를 지웁니다. 요청당 최대 256개입니다. |
+| `texture` | `texture:{width,height,rgba_base64}`. 텍스처는 최대 64×64의 행 우선 RGBA8 원시 바이트입니다. RGB를 재질 색상에 곱하고 투명도는 재질에서 가져옵니다. 미지정 UV는 `[0,0]`입니다. `texture:null`은 텍스처를 지웁니다. |
+
+면과 정점 인덱스는 0부터 시작합니다. 좌표와 이동량은 메시 로컬 기준입니다. 연결된 삼각형은 공유 정점의 이동을 따라가며, 같은 메시를 참조하는 다른 객체의 형상은 보존됩니다. 각 편집 요청은 Undo 한 단계입니다.
+
+```json
+{"request":{"action":"mesh_edit","params":{"action":"move_face","object_id":"OBJECT_ID","face_index":0,"delta":[0,0.25,0]}}}
+```
+
+## 실험 제어
+
+v0.20.1은 화면이 필요하다. v0.20.2부터 timeline_version 2를 알리며, 중계 서버의 timeline.foreground_only가 false이면 원격 세션이 살아 있는 동안 화면을 닫아도 사용할 수 있다. 조회는 query_scene의 timeline, 변경은 execute_scripts의 timeline_edit을 사용한다. 변경은 개발용 원격 스크립트 허용이 필요하다. 앱 기능 조회에서 timeline 지원을 먼저 확인한다.
+
+- 조회 예시 `{"action":"timeline","params":{"object_id":"대상ID"}}`. 객체를 생략하면 공통 시간과 조건만 반환한다. key_ms는 처음 64개만 제공한다. 물체 값은 부모 기준 지역 좌표이며 position은 현재 시간의 키프레임 표본이다. original_position은 편집 원본이다.
+- 변경 예시 `{"action":"timeline_edit","params":{"op":"seek","ms":1250}}`. ms는 0 이상의 정수 밀리초다.
+- play, pause, save, reset은 추가 인수가 없다. save는 세션 내 시점 저장이다. reset은 저장 시점과 캐시를 비우고 원본으로 돌아간다. restore와 seek는 ms를 받는다.
+- configure는 hz(60, 120, 240, 480), gravity_y, object_id와 mass_kg 쌍 중 필요한 값을 받는다.
+- key와 delete_key는 object_id와 ms를 받는다. key는 position, rotation(도), scale의 세 성분 배열을 선택적으로 받는다. 같은 시점의 키는 갱신한다.
+- 저장 시점은 최대 32개이며 장면이 바뀌면 사라진다. 실험 조건 복원 시 중력 및 계산 주기 기본값도 복원한다. 각도 변화율은 오일러 각 성분별 라디안/초다. 0.20에서는 키프레임만 계산한다.
+
+- 저장 시점, 재생 위치와 질량은 세션 메모리에 있다. 운영체제가 프로세스를 종료하거나 세션이 종료되면 이 정보는 사라질 수 있다. 원격 키 변경은 장면 복구본에도 반영한다.
+- 화면 캡처와 별도 시점 관찰은 모두 활성 렌더러가 필요하다. capture_viewport.foreground_only는 true다. viewport_attached는 화면 연결 여부이며 구버전은 null이다. 화면이 분리된 경우 viewport_unavailable을 반환한다.
+
+## 0.21 병진 운동
+
+- 기능 조회에서 timeline.operations에 physics가 있을 때 사용한다. timeline_version은 3이다. 변경은 기존 원격 스크립트 권한을 따른다.
+- 실행 예시 `{"action":"timeline_edit","params":{"op":"physics","object_id":"대상ID","enabled":true,"force_n":[2,0,0],"velocity_m_s":[0,3,0]}}`. 질량과 중력은 configure로 지정한다. 외력과 속도는 생략할 수 있고 새로 시작하면 기본값은 영벡터다.
+- 부모와 키프레임이 없는 물체만 지원한다. 현재 시점에서 운동을 시작한다. 외력만 바꾸면 기존 위치와 속도가 이어진다. 과거로 이동해 조건을 바꾸면 대상의 이후 구간을 대체한다. enabled가 false이면 해당 물체의 운동 기록을 제거한다. 원본의 위치 변경, 부모 지정, 키 추가 시에도 해당 궤적이 해제된다.
+- 단위는 m, kg, s, N이며 Y축이 위쪽이다. 질량은 1e-9 kg 이상, 중력과 입력 외력 및 속도는 성분별 절댓값 1e6 이하다. 중력은 Y축 성분이며 기본값은 -9.81 m/s²이다.
+- timeline 조회 시 dynamic_count와 객체별 physics_enabled, physics_active, object_motion, force_n, acceleration_m_s2를 확인한다. 물리 구간 밖에서는 가속도 값이 null이다. 원본 장면 조회와 타임라인 미리보기는 별개다.
+- 운동 조건은 세션 메모리에 보관한다. reset은 원본 시점으로 복귀하고 저장 지점과 계산 캐시를 지운다. 운동 설정은 재생을 위해 유지한다. 충돌과 회전 동역학은 지원하지 않는다.

@@ -55,8 +55,9 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(os.stat(directory + '/state.db').st_mode & 0o777, 0o600)
                     self.assertEqual(admin('status'), 'registered')
                     async with websockets.connect('ws://127.0.0.1:18777/ws', additional_headers={'Authorization':'Bearer '+token}) as device:
-                        with self.assertRaises(InvalidStatus):
+                        with self.assertRaises(InvalidStatus) as duplicate:
                             async with websockets.connect('ws://127.0.0.1:18777/ws', additional_headers={'Authorization':'Bearer '+token}): pass
+                        self.assertEqual(409,duplicate.exception.response.status_code)
                         async with httpx2.AsyncClient(headers={'X-Blender-Relay-Auth':client_token}) as client, streamable_http_client('http://127.0.0.1:18777/mcp', http_client=client) as (reader,writer):
                             async with ClientSession(reader,writer) as session:
                                 await session.initialize()
@@ -96,6 +97,13 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                                     response = await roundtrip(name, args, name)
                                     self.assertFalse(response.is_error)
                                     self.assertEqual(json.loads(response.content[0].text), sample)
+                                for tool,action,params in [("query_scene","timeline",{}),("execute_scripts","timeline_edit",{"op":"seek","ms":1250}),("execute_scripts","timeline_edit",{"op":"physics","object_id":"abc","enabled":True,"force_n":[1,2,3]})]:
+                                    payload={"ms":1250,"playing":False}
+                                    res=await roundtrip(tool,{"request":{"action":action,"params":params}},action,payload,"result")
+                                    self.assertEqual(res.structured_content["result"],payload)
+                                for bad in [{"op":"physics","object_id":"abc","enabled":True,"force_n":[1,2]},{"op":"physics","object_id":"abc","enabled":False,"velocity_m_s":[1,2,3]},{"op":"seek","ms":-1},{"op":"configure","hz":0},{"op":"key","ms":0,"object_id":"abc","scale":[1,0,1]}]:
+                                    res=await session.call_tool("execute_scripts",{"request":{"action":"timeline_edit","params":bad}})
+                                    self.assertTrue(res.is_error)
                                 summary = await roundtrip('query_scene', {}, 'get_scene')
                                 self.assertFalse(summary.is_error)
                                 self.assertEqual(summary.structured_content['result']['object_count'], 2)
@@ -152,6 +160,19 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                                 legacy_page = await roundtrip('query_scene', {'request': {'offset': 1, 'limit': 1}}, 'get_scene')
                                 self.assertEqual(legacy_page.structured_content['result']['objects'][0]['id'], 'b')
                                 caps = {'enabled': True, 'language': 'javascript', 'api': 'model.mesh', 'api_version': 2, 'code_bytes': 8192, 'capture_viewport': True}
+                                for tv in (1,2,3):
+                                    result=await roundtrip('get_capabilities',{},'script_capabilities',{**caps,'timeline_version':tv,'viewport_attached':False},'result')
+                                    android=result.structured_content['result']['android']
+                                    self.assertIs(android['execute_scripts']['timeline']['foreground_only'],tv==1)
+                                    self.assertEqual('physics' in android['execute_scripts']['timeline']['operations'],tv==3)
+                                    self.assertIs(android['capture_viewport']['viewport_attached'],False)
+                                    self.assertIs(android['capture_viewport']['foreground_only'],True)
+                                no_view=asyncio.create_task(session.call_tool('capture_viewport',{}))
+                                request=json.loads(await asyncio.wait_for(device.recv(),5))
+                                self.assertEqual(request['command'],'capture_viewport')
+                                await device.send(json.dumps({'id':request['id'],'ok':False,'error':{'code':'viewport_unavailable'}}))
+                                err=await asyncio.wait_for(no_view,5)
+                                self.assertEqual(err.structured_content['error']['code'],'viewport_unavailable')
                                 capabilities = await roundtrip('get_capabilities', {}, 'script_capabilities', caps, 'result')
                                 self.assertFalse(capabilities.is_error)
                                 self.assertEqual(capabilities.structured_content['result']['android']['execute_scripts']['status'], 'development_enabled')
@@ -439,6 +460,30 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                                 origin={'object_id':'a','point':[1.0,2.0,3.0]}
                                 got=await roundtrip('query_scene',{'request':{'action':'origin','params':{'object_id':'a'}}},'query_origin',origin,'result')
                                 self.assertEqual(got.structured_content['result'],origin)
+                                v17 = {**v136, "app_version": "0.17.0-dev", "scene_detail_version": 1}
+                                current = await roundtrip("get_capabilities", {}, "script_capabilities", v17, "result")
+                                self.assertIn("mesh_detail", current.structured_content["result"]["scene_query"]["actions"])
+                                self.assertIn("saved", current.structured_content["result"]["android"]["capture_viewport"]["views"])
+                                detail = {"object_id": "a", "total": 1, "faces": [], "next_offset": None, "texture": None}
+                                got = await roundtrip("query_scene", {"request": {"action": "mesh_detail", "params": {"object_id": "a"}}},
+                                                      "mesh_detail", detail, "result")
+                                self.assertEqual(got.structured_content["result"], detail)
+                                edit = {"action": "extrude_face", "object_id": "a", "face_index": 0, "distance": 1}
+                                got = await roundtrip("execute_scripts", {"request": {"action": "mesh_edit", "params": edit}},
+                                                      "mesh_edit", {"object_id": "a", "face_index": 0}, "result")
+                                self.assertFalse(got.is_error)
+                                studio = {"lighting": {}, "camera": None}
+                                got = await roundtrip("query_scene", {"request": {"action": "studio"}}, "studio", studio, "result")
+                                self.assertEqual(got.structured_content["result"], studio)
+                                vertex = {"object_id": "a", "vertex_index": 0}
+                                data = {**vertex, "position": [0, 0, 0], "vertex_count": 3}
+                                got = await roundtrip("query_scene", {"request": {"action": "vertex", "params": vertex}},
+                                                      "query_vertex", data, "result")
+                                self.assertEqual(got.structured_content["result"], data)
+                                moved = {**vertex, "position": [1, 0, 0]}
+                                got = await roundtrip("execute_scripts", {"request": {"action": "move_vertex", "params": moved}},
+                                                      "move_vertex", {**moved, "vertex_count": 3}, "result")
+                                self.assertEqual(got.structured_content["result"]["position"], [1, 0, 0])
                                 pivot={'mode':'custom','point':[1.0,2.0,3.0]}
                                 got=await roundtrip('execute_scripts',{'request':{'action':'transform_edit','params':{'action':'set_pivot',**pivot}}},'transform_edit',{'updated_count':0,'pivot':pivot},'result')
                                 self.assertFalse(got.is_error)

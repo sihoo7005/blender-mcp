@@ -99,6 +99,51 @@ class TriangleMesh private constructor(
         return MeshData(out, elementIndices.copyOf())
     }
 
+    internal fun movedVertices(vertices: List<Int>, delta: Vec3): TriangleMesh {
+        val updated = positions.copyOf()
+        for (i in vertices) {
+            updated[i * 3] += delta.x
+            updated[i * 3 + 1] += delta.y
+            updated[i * 3 + 2] += delta.z
+        }
+        return TriangleMesh(updated, elementIndices, null)
+    }
+
+    internal fun movedVertex(index: Int, point: Vec3): TriangleMesh {
+        val updated = positions.copyOf()
+        updated[index * 3] = point.x
+        updated[index * 3 + 1] = point.y
+        updated[index * 3 + 2] = point.z
+        return TriangleMesh(updated, elementIndices, null)
+    }
+
+    internal fun extrudedFace(face: Int, distance: Double): TriangleMesh {
+        val first = face * 3
+        val a = elementIndices[first]
+        val b = elementIndices[first + 1]
+        val c = elementIndices[first + 2]
+        val origin = vertices[a].d3()
+        val cross = (vertices[b].d3() - origin).cross(vertices[c].d3() - origin)
+        require(cross.dot(cross) > 1e-24) { "degenerate_face" }
+        val delta = cross.normalized() * distance
+        val updated = positions.copyOf(positions.size + 9)
+        val indices = elementIndices.copyOf(elementIndices.size + 18)
+        for (corner in 0..2) {
+            val bottom = elementIndices[first + corner]
+            val nextBottom = elementIndices[first + (corner + 1) % 3]
+            val top = vertexCount + corner
+            val nextTop = vertexCount + (corner + 1) % 3
+            val point = vertices[bottom].d3() + delta
+            updated[top * 3] = point.x
+            updated[top * 3 + 1] = point.y
+            updated[top * 3 + 2] = point.z
+            indices[first + corner] = top
+            val side = elementIndices.size + corner * 6
+            intArrayOf(bottom, nextBottom, nextTop, bottom, nextTop, top).copyInto(indices, side)
+        }
+        return TriangleMesh(updated, indices, null)
+    }
+
     internal fun translated(x:Double,y:Double,z:Double):TriangleMesh {
         val p=positions.copyOf(); for(i in p.indices step 3){p[i]+=x;p[i+1]+=y;p[i+2]+=z}
         return TriangleMesh(p,elementIndices,vertexNormals)

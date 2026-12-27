@@ -10,8 +10,8 @@ android {
         applicationId = "com.sihoo.blendermcp"
         minSdk = 26
         targetSdk = 35
-        versionCode = 48
-        versionName = "0.13.8-dev"
+        versionCode = 63
+        versionName = "0.21.0-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

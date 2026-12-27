@@ -33,11 +33,11 @@ internal object GizmoMath {
         val up = D3(-sin(pitch)*sin(yaw), cos(pitch), -sin(pitch)*cos(yaw))
         val relative = point - (target + offset*distance)
         val depth = relative.dot(forward)
-        if (depth <= .1 || depth >= 1000.0) return emptyList()
+        if (depth <= .1 || depth >= CameraNavigation.FAR) return emptyList()
         val focal = height / (2.0*tan(PI/8))
         fun project(v: D3): Pair<Double, Double>? {
             val z = v.dot(forward)
-            if (z <= .1 || z >= 1000.0) return null
+            if (z <= .1 || z >= CameraNavigation.FAR) return null
             return (width/2.0 + focal*v.dot(right)/z) to (height/2.0 - focal*v.dot(up)/z)
         }
         val origin = project(relative) ?: return emptyList()
@@ -85,13 +85,13 @@ internal object RotationGizmo {
         val forward=offset * -1.0; val right=D3(cos(yaw),0.0,-sin(yaw))
         val up=D3(-sin(pitch)*sin(yaw),cos(pitch),-sin(pitch)*cos(yaw))
         val relative=point-(target+offset*distance); val depth=relative.dot(forward)
-        if (depth <= .2 || depth >= 1000.0) return emptyList()
+        if (depth <= .2 || depth >= CameraNavigation.FAR) return emptyList()
         val radius=depth*tan(PI/8)*RADIUS_FACTOR; val focal=height/(2.0*tan(PI/8))
         val bases=listOf(D3(0.0,1.0,0.0) to D3(0.0,0.0,1.0), D3(0.0,0.0,1.0) to D3(1.0,0.0,0.0), D3(1.0,0.0,0.0) to D3(0.0,1.0,0.0))
         return bases.mapIndexedNotNull { axis,(u,v) ->
             val points=(0 until 64).mapNotNull { i ->
                 val angle=2*PI*i/64; val p=relative+u*(radius*cos(angle))+v*(radius*sin(angle)); val z=p.dot(forward)
-                if (z <= .1 || z >= 1000) null else RingPoint(width/2.0+focal*p.dot(right)/z,height/2.0-focal*p.dot(up)/z,z)
+                if (z <= .1 || z >= CameraNavigation.FAR) null else RingPoint(width/2.0+focal*p.dot(right)/z,height/2.0-focal*p.dot(up)/z,z)
             }
             if(points.size == 64) RotationRing(axis,points,depth) else null
         }

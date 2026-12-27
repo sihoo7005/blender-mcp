@@ -35,7 +35,9 @@ data class SceneObject(
     val meshId: String? = null,
     val material: PbrMaterial = PbrMaterial(),
     val parentId: String? = null,
-    val visible: Boolean = true
+    val visible: Boolean = true,
+    val surface: MeshSurface = MeshSurface(),
+    val keys: List<PoseKey> = emptyList()
 )
 data class MeshDraft(
     val name: String,
@@ -49,7 +51,7 @@ data class MeshDraft(
 data class ScriptRevision(val version: Int, val source: String)
 data class ScriptRun(val version: Int, val createdIds: List<String>, val mode: String = "append", val targetIds: List<String> = emptyList(), val removedIds: List<String> = emptyList())
 data class SavedScript(val id: String, val revisions: List<ScriptRevision>, val runs: List<ScriptRun> = emptyList())
-data class Scene(val objects: List<SceneObject> = emptyList(), val meshes: Map<String, TriangleMesh> = emptyMap(), val scripts: List<SavedScript> = emptyList(), val groups: Map<String,SceneGroup> = emptyMap(), val pivot: PivotSettings = PivotSettings())
+data class Scene(val objects: List<SceneObject> = emptyList(), val meshes: Map<String, TriangleMesh> = emptyMap(), val scripts: List<SavedScript> = emptyList(), val groups: Map<String,SceneGroup> = emptyMap(), val pivot: PivotSettings = PivotSettings(), val lighting: SceneLighting = SceneLighting(), val shot: ShotCamera? = null)
 
 /** The same operations can later be called by the UI or an authenticated adapter. */
 object SceneEditor {
@@ -74,6 +76,7 @@ object SceneEditor {
     fun validate(scene: Scene, obj: SceneObject) {
         validateFields(obj)
         require(if (obj.primitive == Primitive.MESH) obj.meshId != null && scene.meshes.containsKey(obj.meshId) else obj.meshId == null) { "Invalid mesh reference" }
+        if (!obj.surface.isEmpty) obj.surface.validate(requireNotNull(scene.meshes[obj.meshId]))
         require(obj.parentId != obj.id && (obj.parentId == null || scene.objects.any { it.id == obj.parentId })) { "Invalid parent" }
     }
     fun validateHierarchy(scene: Scene, maxDepth: Int = 64) {

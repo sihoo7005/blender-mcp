@@ -39,7 +39,9 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
     private val material: Material
     private val transparentMaterial: Material
     private val selectedMaterial: MaterialInstance
-    private val objectMaterials = mutableMapOf<String, Pair<PbrMaterial, MaterialInstance>>()
+    private val objectMaterials = mutableMapOf<String, Pair<PbrMaterial, List<MaterialInstance>>>()
+    private val texturedOpaque = lazy { buildPbrMaterial(false, true) }
+    private val texturedTransparent = lazy { buildPbrMaterial(true, true) }
     private var sceneData = com.sihoo.blendermcp.Scene()
     private var renderedScene = sceneData
     private var matrixScene:com.sihoo.blendermcp.Scene?=null
@@ -54,6 +56,79 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
         set(value) { field = value; gizmoOverlay.invalidate() }
     private data class Drag(val axis: GizmoAxis, val original: SceneObject, val originalScene: com.sihoo.blendermcp.Scene, val ids: Set<String>, val mode: GizmoMode, val x: Float, val y: Float, var preview: com.sihoo.blendermcp.Scene, val magnet: MagnetSession, var match: MagnetMatch? = null, val ring: RotationRing? = null, var ringAngle: Double = 0.0, var rotationDegrees: Double = 0.0, var error: String? = null)
     private var drag: Drag? = null
+    private data class VertexDrag(
+        val axis: GizmoAxis, val objectId: String, val index: Int, val local: Vec3,
+        val world: D3, val inverse: DoubleArray, val x: Float, val y: Float, var offset: Double = 0.0
+    ) {
+        fun delta() = D3(if (axis.axis == 0) offset else 0.0, if (axis.axis == 1) offset else 0.0,
+            if (axis.axis == 2) offset else 0.0)
+    }
+    private var vertexDrag: VertexDrag? = null
+    private var vertexObject: String? = null
+    private var vertexIndex: Int? = null
+    internal val vertexMode get() = vertexObject != null
+    internal var onVertexMoved: ((String, Int, Vec3) -> Unit)? = null
+
+    internal fun setVertexMode(enabled: Boolean): Boolean {
+        val id = selectedIds.singleOrNull()
+        if (enabled && (id == null || sceneData.objects.none { it.id == id && it.meshId != null })) return false
+        if (drag != null) cancelDrag()
+        vertexDrag = null
+        vertexObject = if (enabled) id else null
+        vertexIndex = null
+        if (enabled) setFlightMode(false)
+        gizmoOverlay.invalidate()
+        return true
+    }
+
+    private fun vertexWorld(): D3? {
+        vertexDrag?.let { return it.world + it.delta() }
+        val id = vertexObject ?: return null
+        val index = vertexIndex ?: return null
+        val obj = sceneData.objects.firstOrNull { it.id == id } ?: return null
+        val mesh = sceneData.meshes[obj.meshId] ?: return null
+        if (index !in 0 until mesh.vertexCount) return null
+        return WorldTransforms.transform(matricesFor(sceneData).getValue(id),
+            D3(mesh.vertexX(index), mesh.vertexY(index), mesh.vertexZ(index)), 1.0)
+    }
+
+    private fun pickVertex(x: Float, y: Float): Int? {
+        val id = vertexObject ?: return null
+        val obj = sceneData.objects.firstOrNull { it.id == id } ?: return null
+        val mesh = sceneData.meshes[obj.meshId] ?: return null
+        val matrix = matricesFor(sceneData).getValue(id)
+        val tolerance = 24.0 * resources.displayMetrics.density
+        val viewOffset = D3(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw))
+        val right = D3(cos(yaw), 0.0, -sin(yaw))
+        val up = D3(-sin(pitch) * sin(yaw), cos(pitch), -sin(pitch) * cos(yaw))
+        val eye = D3(tx, ty, tz) + viewOffset * distance
+        val focal = height / (2.0 * tan(PI / 8))
+        var best: Int? = null
+        var bestDistance = tolerance
+        var bestDepth = Double.POSITIVE_INFINITY
+        for (index in 0 until mesh.vertexCount) {
+            val relative = WorldTransforms.transform(matrix,
+                D3(mesh.vertexX(index), mesh.vertexY(index), mesh.vertexZ(index)), 1.0) - eye
+            val depth = -relative.dot(viewOffset)
+            if (depth <= .1 || depth >= CameraNavigation.FAR) continue
+            val px = width / 2.0 + focal * relative.dot(right) / depth
+            val py = height / 2.0 - focal * relative.dot(up) / depth
+            val screenDistance = hypot(px - x, py - y)
+            if (screenDistance < bestDistance || (screenDistance == bestDistance && depth < bestDepth)) {
+                best = index
+                bestDistance = screenDistance
+                bestDepth = depth
+            }
+        }
+        val index = best ?: return null
+        val candidate = WorldTransforms.transform(matrix,
+            D3(mesh.vertexX(index), mesh.vertexY(index), mesh.vertexZ(index)), 1.0) - eye
+        val length = sqrt(candidate.dot(candidate))
+        val hit = ScenePicking.nearestHit(sceneData, Ray(eye, candidate * (1.0 / length),
+            length * .1 / bestDepth, length - maxOf(1e-6, length * 1e-6)))
+        return index.takeIf { hit == null }
+    }
+
     var snapSettings = SnapSettings()
     var onObjectsTransformed: ((com.sihoo.blendermcp.Scene, com.sihoo.blendermcp.Scene) -> Unit)? = null
     var onObjectSelected: ((String?) -> Unit)? = null
@@ -63,15 +138,55 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
     private var downX = 0f; private var downY = 0f
     private val meshes: Map<Primitive, Mesh>
     private val entities = mutableMapOf<String, Pair<Int, String>>()
-    private val customMeshes = mutableMapOf<String, Pair<TriangleMesh, Mesh>>()
+    private data class CachedMesh(val geometry: TriangleMesh, val surface: MeshSurface, val mesh: Mesh)
+    private val customMeshes = mutableMapOf<String, CachedMesh>()
     private val helper = UiHelper(UiHelper.ContextErrorPolicy.DONT_CHECK)
     private var swapChain: SwapChain? = null
     private var running = false
     private var yaw = .65; private var pitch = .45; private var distance = 4.0
     private var tx = 0.0; private var ty = 0.0; private var tz = 0.0
+    var focusActive=false
+        private set
+    var flightMode=false
+        private set
+    var flightSpeed=40.0
+        private set
+    private var flightRight=0.0;private var flightForward=0.0
+    private var flightUp=false;private var flightDown=false
+    private var flightFrame=0L;private var lookPointer=-1
+    private var lookX=0f;private var lookY=0f
+    fun flightDirection(right:Double,forward:Double){flightRight=right;flightForward=forward}
+    fun flightVertical(up:Boolean,pressed:Boolean){if(up)flightUp=pressed else flightDown=pressed}
+    fun resetFlightInput(){flightDirection(0.0,0.0);flightUp=false;flightDown=false;flightFrame=0;lookPointer=-1}
+    fun cycleFlightSpeed():Double {
+        val speeds=CameraNavigation.speeds;flightSpeed=speeds[(speeds.indexOf(flightSpeed)+1)%speeds.size];return flightSpeed
+    }
+    fun setFlightMode(enabled:Boolean){
+        if(drag!=null)cancelDrag()
+        vertexDrag = null
+        if (enabled && vertexMode) setVertexMode(false)
+        resetFlightInput();if(enabled&&focusActive)releaseFocus();flightMode=enabled;tapCandidate=false;previousCount=0
+        gizmoOverlay.invalidate()
+    }
+    private fun cameraPose()=ObservationPose(D3(tx,ty,tz),yaw,pitch,distance,.1,CameraNavigation.FAR)
+    private fun applyPose(p:ObservationPose){tx=p.target.x;ty=p.target.y;tz=p.target.z;yaw=p.yaw;pitch=p.pitch;distance=p.distance;updateCamera()}
+    fun focusSelection():Boolean {
+        if(selectedIds.isEmpty()||width<=0||height<=0)return false
+        val pose=runCatching{ObservationFraming.pose(sceneData,ObservationSpec(),width.toDouble()/height,cameraPose(),selectedIds)}.getOrNull()?:return false
+        if(pose.distance>CameraNavigation.MAX_DISTANCE)return false
+        setFlightMode(false);applyPose(pose.copy(distance=pose.distance.coerceAtLeast(.2)));focusActive=true;return true
+    }
+    fun releaseFocus(){
+        if(!focusActive)return
+        focusActive=false
+        // Keep eye and direction fixed, but release the selected model as orbit center.
+        applyPose(CameraNavigation.release(cameraPose()))
+    }
     private var lastX = 0f; private var lastY = 0f; private var lastSpan = 0f; private var previousCount = 0
 
-    private fun buildPbrMaterial(transparent: Boolean): Material {
+    private fun buildPbrMaterial(transparent: Boolean, textured: Boolean = false): Material {
+        val color = if (textured) "materialParams.baseColor.rgb * texture(materialParams_albedo, getUV0()).rgb"
+            else "materialParams.baseColor.rgb"
         MaterialBuilder.init()
         val pkg = try {
             MaterialBuilder().platform(MaterialBuilder.Platform.MOBILE).shading(MaterialBuilder.Shading.LIT)
@@ -80,8 +195,13 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
                 .uniformParameter(MaterialBuilder.UniformType.FLOAT, "metallic")
                 .uniformParameter(MaterialBuilder.UniformType.FLOAT, "roughness")
                 .uniformParameter(MaterialBuilder.UniformType.FLOAT3, "emissive")
+                .also {
+                    if (textured) it.require(MaterialBuilder.VertexAttribute.UV0).samplerParameter(
+                        MaterialBuilder.SamplerType.SAMPLER_2D, MaterialBuilder.SamplerFormat.FLOAT,
+                        MaterialBuilder.ParameterPrecision.DEFAULT, "albedo")
+                }
                 .also { if (transparent) it.blending(MaterialBuilder.BlendingMode.TRANSPARENT).depthWrite(false) }
-                .material("void material(inout MaterialInputs material) { prepareMaterial(material); material.baseColor = float4(materialParams.baseColor.rgb * materialParams.baseColor.a, materialParams.baseColor.a); material.metallic = materialParams.metallic; material.roughness = materialParams.roughness; material.emissive = float4(materialParams.emissive, 1.0); }")
+                .material("void material(inout MaterialInputs material) { prepareMaterial(material); material.baseColor = float4($color * materialParams.baseColor.a, materialParams.baseColor.a); material.metallic = materialParams.metallic; material.roughness = materialParams.roughness; material.emissive = float4(materialParams.emissive, 1.0); }")
                 .build(engine)
         } finally { MaterialBuilder.shutdown() }
         check(pkg.isValid) { "Filament material compilation failed" }
@@ -89,10 +209,16 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
         return Material.Builder().payload(payload, payload.remaining()).build(engine)
     }
 
-    private fun createMaterialInstance(value: PbrMaterial, target: Material = if (value.baseColor.w < 1.0) transparentMaterial else material): MaterialInstance {
+    private fun createMaterialInstance(value: PbrMaterial, texture: Texture? = null): MaterialInstance {
+        val target = if (texture == null) {
+            if (value.baseColor.w < 1.0) transparentMaterial else material
+        } else {
+            if (value.baseColor.w < 1.0) texturedTransparent.value else texturedOpaque.value
+        }
         val instance = target.createInstance()
         return try { instance.apply {
             setParameter("baseColor", value.baseColor.x.toFloat(), value.baseColor.y.toFloat(), value.baseColor.z.toFloat(), value.baseColor.w.toFloat())
+            texture?.let { setParameter("albedo", it, TextureSampler(TextureSampler.MagFilter.LINEAR, TextureSampler.WrapMode.REPEAT)) }
             setParameter("metallic", value.metallic.toFloat())
             setParameter("roughness", value.roughness.toFloat())
             setParameter("emissive", value.emissive.x.toFloat(), value.emissive.y.toFloat(), value.emissive.z.toFloat())
@@ -102,7 +228,15 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
         }
     }
 
-    private data class Mesh(val vertices: VertexBuffer, val indices: IndexBuffer, val count: Int, val box: Box)
+    private data class MaterialRange(val offset: Int, val count: Int, val material: PbrMaterial? = null)
+    private data class Mesh(val vertices: VertexBuffer, val indices: IndexBuffer, val box: Box,
+                            val ranges: List<MaterialRange>, val texture: Texture?)
+
+    private fun destroyMesh(mesh: Mesh) {
+        engine.destroyVertexBuffer(mesh.vertices)
+        engine.destroyIndexBuffer(mesh.indices)
+        mesh.texture?.let(engine::destroyTexture)
+    }
     val gizmoOverlay: View = object : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             strokeWidth = 3f * resources.displayMetrics.density
@@ -111,6 +245,7 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
         }
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            if(flightMode)return
             drag?.match?.takeIf { sceneData.objects.none { it.parentId != null } }?.let { match ->
                 val target = sceneData.objects.find { it.id == match.targetId }
                 val moving = renderedScene.objects.find { it.id == selectedId }
@@ -134,13 +269,22 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
                 val relation = when (match.kind) { 0 -> "중심 정렬"; 1, 2 -> "경계 정렬"; else -> "경계 맞춤" }
                 canvas.drawText("자석 · ${target?.name?.take(18) ?: "객체"} · $relation", 12f*resources.displayMetrics.density, 28f*resources.displayMetrics.density, paint)
             }
-            if (selectedIds.isNotEmpty() && drag?.match == null) {
+            if (vertexMode) {
+                paint.color = Color.WHITE
+                val label = vertexIndex?.let { "정점 #$it · 화살표 드래그" } ?: "정점 편집 · 꼭짓점 터치"
+                canvas.drawText(label, 12f * resources.displayMetrics.density, 28f * resources.displayMetrics.density, paint)
+                vertexWorld()?.let { projectCenter(Vec3(it.x, it.y, it.z)) }?.let {
+                    paint.color = Color.YELLOW
+                    canvas.drawCircle(it.x.toFloat(), it.y.toFloat(), 5f * resources.displayMetrics.density, paint)
+                }
+            }
+            if (!vertexMode && selectedIds.isNotEmpty() && drag?.match == null) {
                 paint.color = Color.WHITE
                 val mode = if (gizmoMode == GizmoMode.SCALE) "크기" else "이동 · 회전"
                 val control = if (gizmoMode == GizmoMode.SCALE) "핸들" else "화살표 또는 링"
                 canvas.drawText("$mode · $control 드래그", 12f*resources.displayMetrics.density, 28f*resources.displayMetrics.density, paint)
             }
-            if (gizmoMode != GizmoMode.SCALE) {
+            if (!vertexMode && gizmoMode != GizmoMode.SCALE) {
                 rotationRings().forEach { ring ->
                     ring.points.forEachIndexed { i, a ->
                         val b = ring.points[(i+1)%ring.points.size]
@@ -150,13 +294,13 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
                 }
                 drag?.takeIf { it.mode == GizmoMode.ROTATE }?.let { paint.color=Color.WHITE; canvas.drawText("${"%.1f".format(it.rotationDegrees)}°",12f*resources.displayMetrics.density,52f*resources.displayMetrics.density,paint) }
             }
-            if (gizmoMode != GizmoMode.ROTATE) gizmoAxes().forEach { a ->
+            if (vertexMode || gizmoMode != GizmoMode.ROTATE) gizmoAxes().forEach { a ->
                 paint.color = intArrayOf(Color.rgb(255,85,85), Color.rgb(90,230,115), Color.rgb(85,160,255))[a.axis]
                 val x = a.x.toFloat(); val y = a.y.toFloat(); val ex = (a.x+a.dx).toFloat(); val ey = (a.y+a.dy).toFloat()
                 canvas.drawLine(x, y, ex, ey, paint)
                 val d = hypot(a.dx, a.dy).coerceAtLeast(1.0)
                 val ux = (a.dx/d).toFloat(); val uy = (a.dy/d).toFloat(); val head = 10f*resources.displayMetrics.density
-                if (gizmoMode == GizmoMode.SCALE) {
+                if (!vertexMode && gizmoMode == GizmoMode.SCALE) {
                     canvas.drawRect(ex-head/2, ey-head/2, ex+head/2, ey+head/2, paint)
                 } else {
                     canvas.drawLine(ex, ey, ex-ux*head-uy*head*.55f, ey-uy*head+ux*head*.55f, paint)
@@ -168,6 +312,11 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
     }
     private fun projectCenter(p: Vec3): GizmoAxis? = GizmoMath.axes(D3(p.x,p.y,p.z), width, height, yaw, pitch, distance, D3(tx,ty,tz), 0.0).firstOrNull()
     private fun gizmoAxes(): List<GizmoAxis> {
+        if (vertexMode) {
+            val point = vertexWorld() ?: return emptyList()
+            return GizmoMath.axes(point, width, height, yaw, pitch, distance, D3(tx, ty, tz),
+                20.0 * resources.displayMetrics.density, .82)
+        }
         val objects = renderedScene.objects.filter { it.id in selectedIds }
         if (objects.isEmpty()) return emptyList()
         val matrices = matricesFor(renderedScene)
@@ -199,9 +348,11 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
         helper.attachTo(this)
     }
 
-    private fun makeMesh(geometry: TriangleMesh): Mesh {
+    private fun makeMesh(geometry: TriangleMesh, surface: MeshSurface = MeshSurface()): Mesh {
         val count = geometry.vertexCount
-        val buffer = ByteBuffer.allocateDirect(geometry.vertexBufferBytes()).order(ByteOrder.nativeOrder())
+        val textured = surface.texture != null
+        val stride = if (textured) 36 else 28
+        val buffer = ByteBuffer.allocateDirect(Math.multiplyExact(count, stride)).order(ByteOrder.nativeOrder())
         val normals = FloatArray(Math.multiplyExact(count, 3))
         geometry.fillNormals(normals)
         val tangent = FloatArray(4)
@@ -216,17 +367,42 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
             MathUtils.packTangentFrame(ux, 0f, uz, vx, vy, vz, nx, ny, nz, tangent)
             buffer.putFloat(geometry.vertexX(i).toFloat()).putFloat(geometry.vertexY(i).toFloat()).putFloat(geometry.vertexZ(i).toFloat())
             buffer.putFloat(tangent[0]).putFloat(tangent[1]).putFloat(tangent[2]).putFloat(tangent[3])
+            if (textured) {
+                val uv = surface.uv[i]
+                buffer.putFloat(uv?.first?.toFloat() ?: 0f).putFloat(uv?.second?.toFloat() ?: 0f)
+            }
         }
         buffer.flip()
         var vb: VertexBuffer? = null
         var ib: IndexBuffer? = null
+        var texture: Texture? = null
         try {
             vb = VertexBuffer.Builder().bufferCount(1).vertexCount(count)
-                .attribute(VertexBuffer.VertexAttribute.POSITION, 0, VertexBuffer.AttributeType.FLOAT3, 0, 28)
-                .attribute(VertexBuffer.VertexAttribute.TANGENTS, 0, VertexBuffer.AttributeType.FLOAT4, 12, 28).build(engine)
+                .attribute(VertexBuffer.VertexAttribute.POSITION, 0, VertexBuffer.AttributeType.FLOAT3, 0, stride)
+                .attribute(VertexBuffer.VertexAttribute.TANGENTS, 0, VertexBuffer.AttributeType.FLOAT4, 12, stride)
+                .also { if (textured) it.attribute(VertexBuffer.VertexAttribute.UV0, 0, VertexBuffer.AttributeType.FLOAT2, 28, stride) }
+                .build(engine)
             vb.setBufferAt(engine, 0, buffer)
             val indexData = ByteBuffer.allocateDirect(geometry.indexBufferBytes()).order(ByteOrder.nativeOrder())
-            geometry.writeIndices(indexData); indexData.flip()
+            val ranges = mutableListOf<MaterialRange>()
+            if (surface.faces.isEmpty()) {
+                geometry.writeIndices(indexData)
+                ranges += MaterialRange(0, geometry.indexCount)
+            } else {
+                fun appendFace(face: Int) {
+                    for (corner in 0..2) indexData.putInt(geometry.indexAt(face * 3 + corner))
+                }
+                val baseCount = geometry.indexCount - surface.faces.size * 3
+                if (baseCount > 0) {
+                    for (face in 0 until geometry.indexCount / 3) if (face !in surface.faces) appendFace(face)
+                    ranges += MaterialRange(0, baseCount)
+                }
+                for ((value, entries) in surface.faces.entries.groupBy { it.value }) {
+                    ranges += MaterialRange(indexData.position() / 4, entries.size * 3, value)
+                    entries.forEach { appendFace(it.key) }
+                }
+            }
+            indexData.flip()
             ib = IndexBuffer.Builder().indexCount(geometry.indexCount).bufferType(IndexBuffer.Builder.IndexType.UINT).build(engine)
             ib.setBuffer(engine, indexData)
             var minX=Double.POSITIVE_INFINITY; var minY=minX; var minZ=minX
@@ -238,8 +414,17 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
             }
             val box = Box(((minX+maxX)/2).toFloat(), ((minY+maxY)/2).toFloat(), ((minZ+maxZ)/2).toFloat(),
                 ((maxX-minX)/2).toFloat().coerceAtLeast(.00001f), ((maxY-minY)/2).toFloat().coerceAtLeast(.00001f), ((maxZ-minZ)/2).toFloat().coerceAtLeast(.00001f))
-            return Mesh(requireNotNull(vb), requireNotNull(ib), geometry.indexCount, box)
+            surface.texture?.let { image ->
+                val bytes = image.pixels()
+                val pixels = ByteBuffer.allocateDirect(bytes.size).apply { put(bytes); flip() }
+                val created = Texture.Builder().width(image.width).height(image.height).levels(1)
+                    .sampler(Texture.Sampler.SAMPLER_2D).format(Texture.InternalFormat.SRGB8_A8).build(engine)
+                texture = created
+                created.setImage(engine, 0, Texture.PixelBufferDescriptor(pixels, Texture.Format.RGBA, Texture.Type.UBYTE, 1))
+            }
+            return Mesh(requireNotNull(vb), requireNotNull(ib), box, ranges, texture)
         } catch (failure: Throwable) {
+            texture?.let { runCatching { engine.destroyTexture(it) } }
             ib?.let { runCatching { engine.destroyIndexBuffer(it) } }
             vb?.let { runCatching { engine.destroyVertexBuffer(it) } }
             throw failure
@@ -251,12 +436,16 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
         val oldSelected = selectedId; val oldSelection = selectedIds
         val oldScene = sceneData
         drag = null
+        vertexDrag = null
         try {
             val visible = SceneHierarchy.visibleIds(scene)
             selectedId = selected?.takeIf { it in visible }
             selectedIds = if (selection.all { it in visible }) selection else emptySet()
+            if(focusActive&&selectedIds!=oldSelection)releaseFocus()
             sceneData = scene
             renderScene(scene)
+            if (vertexMode && (selectedIds.singleOrNull() != vertexObject ||
+                    scene.objects.none { it.id == vertexObject && it.meshId != null })) setVertexMode(false)
         } catch (failure: Throwable) {
             sceneData = oldScene; selectedId = oldSelected; selectedIds = oldSelection
             runCatching { renderScene(previous) }
@@ -266,54 +455,104 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
     }
     private fun renderScene(scene: com.sihoo.blendermcp.Scene) {
         renderedScene = scene
+        val settings = scene.lighting
+        val lighting = engine.lightManager
+        val directional = lighting.getInstance(light)
+        val direction = settings.direction.d3().normalized()
+        lighting.setDirection(directional, direction.x.toFloat(), direction.y.toFloat(), direction.z.toFloat())
+        lighting.setColor(directional, settings.color.x.toFloat(), settings.color.y.toFloat(), settings.color.z.toFloat())
+        lighting.setIntensity(directional, settings.intensity.toFloat())
+        fill.setIntensity(settings.ambient.toFloat())
+        val bg = settings.background
+        skybox.setColor(bg.x.toFloat(), bg.y.toFloat(), bg.z.toFloat(), 1f)
         val matrices = matricesFor(scene)
         val visible = SceneHierarchy.visibleIds(scene)
         val wanted = scene.objects.filter { it.id in visible }.associateBy { it.id }
-        fun key(obj: SceneObject) = obj.meshId ?: obj.primitive.name
-        val changed = customMeshes.keys.filter { id -> scene.meshes[id] != customMeshes[id]?.first }.toSet()
-        entities.keys.toList().filter { id -> wanted[id]?.let(::key) != entities[id]?.second || entities[id]?.second in changed }.forEach { removeEntity(it) }
-        val usedMeshes = scene.objects.mapNotNull { it.meshId }.toSet()
-        customMeshes.keys.toList().filter { it in changed || it !in usedMeshes }.forEach { id ->
-            customMeshes.remove(id)?.second?.let { engine.destroyVertexBuffer(it.vertices); engine.destroyIndexBuffer(it.indices) }
+        fun key(obj: SceneObject) = when {
+            obj.surface.hasAppearance -> "surface:${obj.id}"
+            else -> obj.meshId ?: obj.primitive.name
         }
+        val meshOwners = scene.objects.filter { it.meshId != null }.associateBy(::key)
+        val changed = customMeshes.keys.filter { id ->
+            val obj = meshOwners[id]
+            val cached = customMeshes.getValue(id)
+            obj == null || scene.meshes[obj.meshId] !== cached.geometry || (obj.surface.takeIf { it.hasAppearance } ?: MeshSurface()) != cached.surface
+        }.toSet()
+        entities.keys.toList().filter { id ->
+            val entityKey = entities[id]?.second
+            wanted[id]?.let(::key) != entityKey || entityKey in changed
+        }.forEach { removeEntity(it) }
+        changed.forEach { id -> customMeshes.remove(id)?.mesh?.let(::destroyMesh) }
+
         wanted.values.forEach { obj ->
+            val geometry = obj.meshId?.let { scene.meshes.getValue(it) }
+            val mesh = if (geometry == null) meshes.getValue(obj.primitive) else customMeshes.getOrPut(key(obj)) {
+                val surface = obj.surface.takeIf { it.hasAppearance } ?: MeshSurface()
+                CachedMesh(geometry, surface, makeMesh(geometry, surface))
+            }.mesh
             val entity = entities[obj.id]?.first ?: run {
                 val id = EntityManager.get().create()
                 try {
-                    val geometry = obj.meshId?.let { scene.meshes.getValue(it) }
-                    val mesh = if (geometry != null) customMeshes.getOrPut(obj.meshId!!) { geometry to makeMesh(geometry) }.second else meshes.getValue(obj.primitive)
-                    RenderableManager.Builder(1).boundingBox(mesh.box)
-                        .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, mesh.vertices, mesh.indices, 0, mesh.count)
-                        .material(0, material.defaultInstance).castShadows(false).receiveShadows(false).build(engine, id)
-                    world.addEntity(id); entities[obj.id] = id to key(obj)
+                    val builder = RenderableManager.Builder(mesh.ranges.size).boundingBox(mesh.box)
+                    mesh.ranges.forEachIndexed { slot, range ->
+                        builder.geometry(slot, RenderableManager.PrimitiveType.TRIANGLES, mesh.vertices, mesh.indices, range.offset, range.count)
+                            .material(slot, material.defaultInstance)
+                    }
+                    builder.castShadows(false).receiveShadows(false).build(engine, id)
+                    world.addEntity(id)
+                    entities[obj.id] = id to key(obj)
                     id
                 } catch (failure: Throwable) {
-                    runCatching { world.removeEntity(id) }; runCatching { engine.destroyEntity(id) }
+                    runCatching { world.removeEntity(id) }
+                    runCatching { engine.destroyEntity(id) }
                     runCatching { EntityManager.get().destroy(id) }
                     throw failure
                 }
             }
-            val current = objectMaterials[obj.id]
-            if (current?.first != obj.material) {
-                objectMaterials[obj.id] = obj.material to createMaterialInstance(obj.material)
+            val previous = objectMaterials[obj.id]
+            val instances = if (previous?.first == obj.material) previous.second else {
+                val created = mutableListOf<MaterialInstance>()
+                try {
+                    mesh.ranges.forEach { created += createMaterialInstance(it.material ?: obj.material, mesh.texture) }
+                } catch (failure: Throwable) {
+                    created.forEach(engine::destroyMaterialInstance)
+                    throw failure
+                }
+                objectMaterials[obj.id] = obj.material to created
+                created
             }
-            engine.renderableManager.setMaterialInstanceAt(engine.renderableManager.getInstance(entity), 0, if (obj.id in selectedIds) selectedMaterial else objectMaterials.getValue(obj.id).second)
-            if (current?.first != obj.material) current?.second?.let(engine::destroyMaterialInstance)
+            val manager = engine.renderableManager
+            val renderable = manager.getInstance(entity)
+            instances.forEachIndexed { slot, instance ->
+                val highlight = obj.id in selectedIds && !obj.surface.hasAppearance
+                manager.setMaterialInstanceAt(renderable, slot, if (highlight) selectedMaterial else instance)
+            }
+            if (previous?.first != obj.material) previous?.second?.forEach(engine::destroyMaterialInstance)
             val source = matrices.getValue(obj.id)
-            val m = FloatArray(16){source[it].toFloat()}
-            engine.transformManager.setTransform(engine.transformManager.getInstance(entity), m)
+            engine.transformManager.setTransform(engine.transformManager.getInstance(entity), FloatArray(16) { source[it].toFloat() })
         }
         gizmoOverlay.invalidate()
     }
+
     private fun removeEntity(id: String) {
         entities.remove(id)?.first?.let { world.removeEntity(it); engine.destroyEntity(it); EntityManager.get().destroy(it) }
-        objectMaterials.remove(id)?.second?.let(engine::destroyMaterialInstance)
+        objectMaterials.remove(id)?.second?.forEach(engine::destroyMaterialInstance)
     }
     fun resume() { if (!running) { running = true; Choreographer.getInstance().postFrameCallback(this) } }
-    fun pause() { if (drag != null) cancelDrag(); running = false; Choreographer.getInstance().removeFrameCallback(this) }
+    fun pause() { vertexDrag = null; if (drag != null) cancelDrag(); resetFlightInput(); running = false; Choreographer.getInstance().removeFrameCallback(this) }
     override fun doFrame(frameTimeNanos: Long) {
         if (!running) return
         Choreographer.getInstance().postFrameCallback(this)
+        if(flightMode){
+            val dt=if(flightFrame==0L)0.0 else (frameTimeNanos-flightFrame)/1e9
+            flightFrame=frameTimeNanos
+            val vertical=(if(flightUp)1.0 else 0.0)-(if(flightDown)1.0 else 0.0)
+            if(flightRight!=0.0||flightForward!=0.0||vertical!=0.0){
+                val delta=CameraNavigation.movement(yaw,flightRight,flightForward,vertical,flightSpeed,dt)
+                val next=D3(tx,ty,tz)+delta
+                if(listOf(next.x,next.y,next.z).all{it.isFinite()&&abs(it)<=1e7}){tx=next.x;ty=next.y;tz=next.z;updateCamera()}
+            }
+        }
         swapChain?.let { if (helper.isReadyToRender && renderer.beginFrame(it, frameTimeNanos)) { renderer.render(view); renderer.endFrame() } }
     }
     override fun onNativeWindowChanged(surface: Surface) { swapChain?.let { engine.destroySwapChain(it) }; swapChain = engine.createSwapChain(surface) }
@@ -321,7 +560,7 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
     override fun onResized(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
         view.viewport = ViewportRect(width, height)
-        camera.setProjection(45.0, width.toDouble() / height, .1, 1000.0, Camera.Fov.VERTICAL)
+        camera.setProjection(45.0, width.toDouble() / height, .1, CameraNavigation.FAR, Camera.Fov.VERTICAL)
         gizmoOverlay.invalidate()
         FilamentHelper.synchronizePendingFrames(engine)
     }
@@ -330,8 +569,11 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
         pause(); if (observationCleanup != null) { engine.flushAndWait(); observationCleanup?.invoke() }; helper.detach(); entities.keys.toList().forEach { removeEntity(it) }
         world.removeEntity(light); engine.destroyEntity(light); EntityManager.get().destroy(light)
         view.scene = null; view.camera = null; world.skybox = null; world.indirectLight = null
-        meshes.values.forEach { engine.destroyVertexBuffer(it.vertices); engine.destroyIndexBuffer(it.indices) }
-        customMeshes.values.forEach { engine.destroyVertexBuffer(it.second.vertices); engine.destroyIndexBuffer(it.second.indices) }; customMeshes.clear()
+        meshes.values.forEach(::destroyMesh)
+        customMeshes.values.forEach { destroyMesh(it.mesh) }
+        customMeshes.clear()
+        if (texturedOpaque.isInitialized()) engine.destroyMaterial(texturedOpaque.value)
+        if (texturedTransparent.isInitialized()) engine.destroyMaterial(texturedTransparent.value)
         engine.destroyMaterialInstance(selectedMaterial); engine.destroyMaterial(transparentMaterial); engine.destroyMaterial(material); engine.destroyIndirectLight(fill); engine.destroySkybox(skybox); engine.destroyView(view); engine.destroyScene(world)
         engine.destroyCameraComponent(cameraEntity); EntityManager.get().destroy(cameraEntity); engine.destroyRenderer(renderer); engine.destroy()
     }
@@ -388,9 +630,9 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
             callback(null,"capture_memory_budget"); return
         }
         val pose=try {
-            ObservationFraming.pose(sceneData,spec,w.toDouble()/h,ObservationPose(D3(tx,ty,tz),yaw,pitch,distance,.1,1000.0))
+            ObservationFraming.pose(sceneData,spec,w.toDouble()/h,cameraPose())
         } catch (e: Exception) {
-            callback(null,e.message?.takeIf { it in setOf("capture_target_not_found","capture_target_not_visible") } ?: "capture_failed"); return
+            callback(null,e.message?.takeIf { it in setOf("capture_target_not_found","capture_target_not_visible","capture_camera_not_found") } ?: "capture_failed"); return
         }
         val main=Handler(Looper.getMainLooper())
         var obsView: com.google.android.filament.View?=null
@@ -415,7 +657,7 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
             val observer=engine.createCamera(cameraId)
             val eye=pose.eye(); val up=pose.up()
             observer.setExposure(16f,1f/125f,100f)
-            observer.setProjection(45.0,w.toDouble()/h,pose.near,pose.far,Camera.Fov.VERTICAL)
+            observer.setProjection(if (spec.view == "saved") requireNotNull(sceneData.shot).fov else 45.0, w.toDouble()/h, pose.near, pose.far, Camera.Fov.VERTICAL)
             observer.lookAt(eye.x,eye.y,eye.z,pose.target.x,pose.target.y,pose.target.z,up.x,up.y,up.z)
             val c=Texture.Builder().width(w).height(h).levels(1).sampler(Texture.Sampler.SAMPLER_2D)
                 .format(Texture.InternalFormat.RGBA8).usage(Texture.Usage.COLOR_ATTACHMENT or Texture.Usage.SAMPLEABLE or Texture.Usage.BLIT_SRC).build(engine)
@@ -471,12 +713,53 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
         gizmoOverlay.invalidate()
     }
     override fun performClick(): Boolean { super.performClick(); return true }
+    internal var previewOnly=false
+        set(value){
+            if(value && vertexMode)setVertexMode(false)
+            field=value
+        }
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if(flightMode){
+            when(event.actionMasked){
+                MotionEvent.ACTION_DOWN->{lookPointer=event.getPointerId(0);lookX=event.x;lookY=event.y;parent?.requestDisallowInterceptTouchEvent(true)}
+                MotionEvent.ACTION_MOVE->{val i=event.findPointerIndex(lookPointer);if(i>=0){
+                    val x=event.getX(i);val y=event.getY(i)
+                    applyPose(CameraNavigation.look(cameraPose(),(x-lookX).toDouble(),(y-lookY).toDouble()))
+                    lookX=x;lookY=y
+                }}
+                MotionEvent.ACTION_POINTER_UP->{if(event.getPointerId(event.actionIndex)==lookPointer)lookPointer=-1}
+                MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{lookPointer=-1;parent?.requestDisallowInterceptTouchEvent(false)}
+            }
+            return true
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x; downY = event.y; tapCandidate = true
+                if(previewOnly){
+                    previousCount=0
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
                 val obj = sceneData.objects.find { it.id == selectedId }
                 val tolerance = 24.0*resources.displayMetrics.density
+                if (vertexMode) {
+                    val index = vertexIndex
+                    val world = vertexWorld()
+                    val axis = gizmoAxes().mapNotNull { a ->
+                        a.hit(event.x.toDouble(), event.y.toDouble(), tolerance)?.let { a to it }
+                    }.minByOrNull { it.second }?.first
+                    if (axis != null && obj != null && index != null && world != null) {
+                        val inverse = WorldTransforms.inverse(matricesFor(sceneData).getValue(obj.id))
+                        if (inverse != null) {
+                            val local = sceneData.meshes.getValue(requireNotNull(obj.meshId)).vertices[index]
+                            vertexDrag = VertexDrag(axis, obj.id, index, local, world, inverse, event.x, event.y)
+                        } else onTransformError?.invoke("singular_transform")
+                        tapCandidate = false
+                    }
+                    previousCount = 0
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
                 val ringHit = if (gizmoMode != GizmoMode.SCALE) rotationRings().mapNotNull { ring -> ring.hit(event.x.toDouble(), event.y.toDouble(), tolerance)?.let { ring to it } }.minByOrNull { it.second.distance } else null
                 val axisHit = if (gizmoMode != GizmoMode.ROTATE) gizmoAxes().mapNotNull { a -> a.hit(event.x.toDouble(), event.y.toDouble(), tolerance)?.let { a to it } }.minByOrNull { it.second }
                     else null
@@ -498,9 +781,25 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
             }
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
                 if (drag != null) cancelDrag()
+                vertexDrag = null
+                gizmoOverlay.invalidate()
                 tapCandidate = false; previousCount = 0; parent?.requestDisallowInterceptTouchEvent(true); return true
             }
             MotionEvent.ACTION_UP -> {
+                val movedVertex = vertexDrag
+                if (movedVertex != null) {
+                    vertexDrag = null
+                    if (movedVertex.offset != 0.0) {
+                        val offset = WorldTransforms.transform(movedVertex.inverse, movedVertex.delta(), 0.0)
+                        val local = movedVertex.local
+                        onVertexMoved?.invoke(movedVertex.objectId, movedVertex.index,
+                            Vec3(local.x + offset.x, local.y + offset.y, local.z + offset.z))
+                    }
+                    gizmoOverlay.invalidate()
+                    previousCount = 0
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
                 val completed = drag
                 if (completed != null) {
                     drag = null; renderScene(sceneData)
@@ -510,12 +809,21 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
                 }
                 if (tapCandidate && hypot(event.x - downX, event.y - downY) <= touchSlop && event.eventTime - event.downTime < ViewConfiguration.getLongPressTimeout() && width > 0 && height > 0) {
                     val ray = ScenePicking.cameraRay(event.x, event.y, width, height, yaw, pitch, distance, D3(tx, ty, tz))
-                    onObjectSelected?.invoke(ScenePicking.pick(sceneData, ray)); performClick()
+                    if (vertexMode) {
+                        vertexIndex = pickVertex(event.x, event.y)
+                        gizmoOverlay.invalidate()
+                    } else onObjectSelected?.invoke(ScenePicking.pick(sceneData, ray))
+                    performClick()
                 }
                 tapCandidate = false; previousCount = 0; parent?.requestDisallowInterceptTouchEvent(false); return true
             }
-            MotionEvent.ACTION_CANCEL -> { if (drag != null) cancelDrag(); tapCandidate = false; previousCount = 0; parent?.requestDisallowInterceptTouchEvent(false); return true }
+            MotionEvent.ACTION_CANCEL -> { vertexDrag = null; gizmoOverlay.invalidate(); if (drag != null) cancelDrag(); tapCandidate = false; previousCount = 0; parent?.requestDisallowInterceptTouchEvent(false); return true }
             MotionEvent.ACTION_MOVE -> {
+                vertexDrag?.let {
+                    it.offset = it.axis.drag((event.x - it.x).toDouble(), (event.y - it.y).toDouble())
+                    gizmoOverlay.invalidate()
+                    return true
+                }
                 val activeDrag = drag
                 if (activeDrag != null) {
                     activeDrag.ring?.nearest(event.x.toDouble(), event.y.toDouble(), activeDrag.ringAngle)?.let { hit ->
@@ -559,7 +867,7 @@ class Viewport(context: Context) : SurfaceView(context), UiHelper.RendererCallba
                         tx += (-dx * cos(yaw) - dy * sin(pitch) * sin(yaw)) * factor
                         ty += dy * cos(pitch) * factor
                         tz += (dx * sin(yaw) - dy * sin(pitch) * cos(yaw)) * factor
-                        if (span > 1f && lastSpan > 1f) distance = (distance * lastSpan / span).coerceIn(.2, 200.0)
+                        if (span > 1f && lastSpan > 1f) distance = (distance * lastSpan / span).coerceIn(.2, CameraNavigation.MAX_DISTANCE)
                     }
                     updateCamera()
                 }

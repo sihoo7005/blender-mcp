@@ -9,10 +9,11 @@ internal data class ObservationSpec(val maxDimension: Int = 640, val view: Strin
         require(maxDimension in 128..2048 && view in VIEWS)
         require(targetIds == null || targetIds.size in 1..256)
         require(targetIds == null || groupId == null)
+        require(view != "saved" || (targetIds == null && groupId == null))
         require((targetIds.orEmpty() + listOfNotNull(groupId)).all { it.matches(Regex("[A-Za-z0-9_-]{1,64}")) })
     }
     companion object {
-        val VIEWS = setOf("current","front","back","left","right","top","bottom","iso")
+        val VIEWS = setOf("current","front","back","left","right","top","bottom","iso","saved")
         fun parse(p: JSONObject): ObservationSpec {
             require(p.keys().asSequence().all { it in setOf("max_dimension","view","target_ids","group_id") })
             val dim = if (p.has("max_dimension")) p.get("max_dimension") as? Int ?: error("invalid_dimension") else 640
@@ -31,12 +32,13 @@ internal data class ObservationPose(val target: D3, val yaw: Double, val pitch: 
     fun up(): D3 = if (abs(cos(pitch)) < 1e-7) D3(0.0,0.0,if(pitch>0)-1.0 else 1.0) else D3(0.0,1.0,0.0)
 }
 internal object ObservationFraming {
-    fun pose(scene: Scene, spec: ObservationSpec, aspect: Double, current: ObservationPose): ObservationPose {
+    fun pose(scene: Scene, spec: ObservationSpec, aspect: Double, current: ObservationPose, selection: Set<String>? = null): ObservationPose {
         require(aspect.isFinite() && aspect>0)
-        if (spec.view == "current" && spec.targetIds == null && spec.groupId == null) return current
+        if (spec.view == "saved") return requireNotNull(scene.shot) { "capture_camera_not_found" }.pose()
+        if (selection == null && spec.view == "current" && spec.targetIds == null && spec.groupId == null) return current
         val visible = SceneHierarchy.visibleIds(scene)
         val byId = scene.objects.associateBy { it.id }
-        val roots = spec.targetIds ?: spec.groupId?.let { g -> SceneGroups.members(scene,g) }
+        val roots = selection ?: spec.targetIds ?: spec.groupId?.let { g -> SceneGroups.members(scene,g) }
         if (roots != null) require(roots.isNotEmpty() && roots.all { it in byId }) { "capture_target_not_found" }
         fun included(o: SceneObject): Boolean {
             if (roots == null) return true

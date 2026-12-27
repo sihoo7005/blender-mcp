@@ -15,10 +15,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.IOException
 import org.json.JSONObject
+import org.json.JSONArray
 import java.util.concurrent.TimeUnit
 
-class RemoteConnection(private val activity: Activity, private val handler: RemoteCommandHandler,
-                       private val store: SceneStore, private val viewport: Viewport, private val refresh: () -> Unit,
+class RemoteConnection(private val activity: android.content.Context, private val handler: RemoteCommandHandler,
+                       private val store: SceneStore, private val currentViewport: () -> Viewport?, private val refresh: () -> Unit,
+                       private val timeline:(Boolean,JSONObject)->JSONObject,
                        private val status: (String) -> Unit) {
     private val main = Handler(Looper.getMainLooper())
     private val sandbox = SandboxRunner(activity)
@@ -42,7 +44,7 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
     private val client = OkHttpClient.Builder().pingInterval(25, TimeUnit.SECONDS).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build()
     private var socket: WebSocket? = null
     private var active = false
-    private val seen = LinkedHashMap<String, String?>()
+    private val seen = RequestHistory()
     private val uploads = ScriptUpload()
     private var spatialBusy=false
     private var lastSpatialDiagnostic=JSONObject().put("status","unknown")
@@ -53,6 +55,8 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
     private var targetUrl = ""
     private var targetToken = ""
     private var retry: Runnable? = null
+    private var lastDisconnectReason = "none"
+    private var lastDisconnectAt = 0L
 
     private fun baseUrl(url: String): okhttp3.HttpUrl {
         val parsed = url.toHttpUrlOrNull() ?: error("주소 오류")
@@ -82,8 +86,10 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
     fun connect(url: String, token: String) {
         val base = baseUrl(url)
         require(token.matches(Regex("[0-9a-f]{64}")))
+        val nextUrl = base.newBuilder().addPathSegment("ws").build().toString().replaceFirst("https://", "wss://")
+        if (desired && targetUrl == nextUrl && targetToken == token) return
         disconnect()
-        targetUrl = base.newBuilder().addPathSegment("ws").build().toString().replaceFirst("https://", "wss://")
+        targetUrl = nextUrl
         targetToken = token; desired = true; retrySeconds = 1; open()
     }
     private fun open() {
@@ -97,13 +103,22 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
                 main.post { if (active && socket === webSocket) receive(webSocket, text) }
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { main.post { ended(webSocket) } }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { main.post { ended(webSocket) } }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val code=response?.code
+                main.post { ended(webSocket, if(code!=null)"http_$code" else "network_failure", code==401||code==403) }
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { main.post { ended(webSocket,"close_$code") } }
         })
     }
-    private fun ended(ws: WebSocket) {
+    private fun ended(ws: WebSocket, reason: String, authRejected:Boolean=false) {
         if (socket !== ws) return
+        lastDisconnectReason=reason;lastDisconnectAt=System.currentTimeMillis()
         active = false; socket = null; uploads.clear(); sandbox.cancel()
+        if(authRejected){
+            desired=false;targetToken="";targetUrl=""
+            status("인증 거부 · 서버 등록 및 기기 정보 확인")
+            return
+        }
         if (desired) {
             status("연결 끊김 · 재시도 대기")
             val task = Runnable { open() }; retry = task
@@ -121,7 +136,8 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
         fun expireUploads() {
             uploads.expire(System.currentTimeMillis()).forEach { expiredId ->
                 val response = JSONObject().put("id", expiredId).put("ok", false).put("error", "expired").toString()
-                seen[expiredId] = response
+                val now=System.currentTimeMillis()
+                if(seen.reserve(expiredId,now,now))seen.complete(expiredId,response)
                 if (active && socket === ws) ws.send(response)
             }
         }
@@ -131,30 +147,45 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
         if (!id.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { ws.close(1008, "invalid id"); return }
         if (json.optString("kind") == "script_upload_chunk") {
             if (seen.containsKey(id)) return
-            if (seen.size >= 256) { ws.close(1008, "request limit"); disconnect(); return }
             try {
                 uploads.append(json, System.currentTimeMillis())
                 main.postDelayed({ if (active && socket === ws) expireUploads() }, (json.getLong("deadline_ms") - System.currentTimeMillis()).coerceAtLeast(0))
             }
             catch (_: Exception) {
                 val response = JSONObject().put("id", id).put("ok", false).put("error", "invalid_upload").toString()
-                seen[id] = response; ws.send(response)
+                if(seen.reserve(id,json.optLong("deadline_ms",0),System.currentTimeMillis()))seen.complete(id,response)
+                ws.send(response)
             }
             return
         }
         if (seen.containsKey(id)) { seen[id]?.let { ws.send(it) }; return }
-        if (seen.size >= 256) { ws.close(1008, "request limit"); disconnect(); return }
-        seen[id] = null
-        fun respond(result: String) { seen[id] = result; if (active && socket === ws) ws.send(result) }
+        val deadline = json.optLong("deadline_ms", 0)
         fun error(code: String, detail: JSONObject? = null): String {
             val value = if (detail == null) code else JSONObject().put("code", code).put("details", detail)
             return JSONObject().put("id", id).put("ok", false).put("error", value).toString()
         }
-        val deadline = json.optLong("deadline_ms", 0)
+        if(!seen.reserve(id,deadline,System.currentTimeMillis())){
+            uploads.discard(id)
+            ws.send(error("too_many_requests"))
+            return
+        }
+        fun respond(result: String) { if (active && socket === ws) { seen.complete(id,result); ws.send(result) } }
         if (deadline <= System.currentTimeMillis() || deadline > System.currentTimeMillis() + 120_000) { respond(error("expired")); return }
         val type = json.optString("command", "")
         if (uploads.has(id) && (type != "execute_scripts" || !json.optJSONObject("params").let { it != null && it.has("upload_size") })) {
             uploads.discard(id); respond(error("invalid_upload")); return
+        }
+        if(type=="timeline" || type=="timeline_edit"){
+            val editing=type=="timeline_edit"
+            if(editing && !developer.getBoolean("remote_scripts_enabled",false)){respond(error("scripts_disabled"));return}
+            if(editing && sandbox.isRunning){respond(error("sandbox_busy"));return}
+            try{
+                val data=timeline(editing,json.getJSONObject("params"))
+                respond(JSONObject().put("id",id).put("ok",true).put("result",data).toString())
+            }catch(e:Exception){
+                respond(error(e.message?.takeIf{it in setOf("editor_unavailable","object_not_found","physics_requires_unkeyed_root")} ?: "invalid_timeline_request"))
+            }
+            return
         }
         if(type=="query_spatial"){
             if(spatialBusy){respond(error("spatial_busy"));return}
@@ -184,6 +215,60 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
                     },"spatial-query").start()
                 }catch(e:Exception){spatialBusy=false;respond(error("spatial_unavailable"))}
             }catch(e:Exception){respond(error("invalid_spatial_request"))}
+            return
+        }
+        if (type in setOf("mesh_detail", "studio", "mesh_edit", "studio_edit")) {
+            val editing = type.endsWith("_edit")
+            try {
+                json.fields("id", "deadline_ms", "command", "params")
+                val params = json.getJSONObject("params")
+                val result = if (editing) {
+                    if (!developer.getBoolean("remote_scripts_enabled", false)) { respond(error("scripts_disabled")); return }
+                    if (sandbox.isRunning) { respond(error("sandbox_busy")); return }
+                    val memory = MeshMemorySnapshot(ScriptLimits.javaAvailable(), systemAvailable())
+                    val budget = minOf(memory.operationBytes, (memory.retainedMeshBytes - handler.retainedMeshBytes()).coerceAtLeast(0))
+                    handler.editSceneDetails(type, params, budget, refresh)
+                } else RemoteSceneDetails.query(handler.getScene(), type, params)
+                respond(JSONObject().put("id", id).put("ok", true).put("result", result).toString())
+            } catch (failure: Exception) {
+                val known = setOf("object_not_found", "object_hidden", "mesh_required", "face_index_out_of_range",
+                    "vertex_memory_budget", "scene_mesh_limit", "vertex_render_failed", "degenerate_face", "surface_budget")
+                respond(error(failure.message?.takeIf { it in known } ?: "invalid_scene_detail_request"))
+            }
+            return
+        }
+        if (type == "query_vertex" || type == "move_vertex") {
+            val moving = type == "move_vertex"
+            try {
+                if (moving && !developer.getBoolean("remote_scripts_enabled", false)) { respond(error("scripts_disabled")); return }
+                if (moving && sandbox.isRunning) { respond(error("sandbox_busy")); return }
+                require(json.keys().asSequence().toSet() == setOf("id", "deadline_ms", "command", "params"))
+                val params = json.getJSONObject("params")
+                require(params.keys().asSequence().toSet() == setOf("object_id", "vertex_index") +
+                    if (moving) setOf("position") else emptySet())
+                val objectId = params.get("object_id") as? String
+                require(objectId != null && objectId.matches(Regex("[A-Za-z0-9_-]{1,64}")))
+                val index = params.get("vertex_index") as? Int ?: throw IllegalArgumentException()
+                val original = handler.getScene()
+                val (_, mesh) = vertexMesh(original, objectId)
+                val point = if (moving) {
+                    val position = params.getJSONArray("position")
+                    require(position.length() == 3)
+                    fun coordinate(i: Int) = (position.get(i) as? Number)?.toDouble() ?: throw IllegalArgumentException()
+                    val next = Vec3(coordinate(0), coordinate(1), coordinate(2))
+                    val memory = MeshMemorySnapshot(ScriptLimits.javaAvailable(), systemAvailable())
+                    handler.moveVertex(objectId, index, next, minOf(memory.operationBytes,
+                        (memory.retainedMeshBytes - handler.retainedMeshBytes()).coerceAtLeast(0)), refresh)
+                    next
+                } else vertexPosition(mesh, index)
+                val data = JSONObject().put("object_id", objectId).put("vertex_index", index)
+                    .put("position", JSONArray(listOf(point.x, point.y, point.z))).put("vertex_count", mesh.vertexCount)
+                respond(JSONObject().put("id", id).put("ok", true).put("result", data).toString())
+            } catch (failure: Exception) {
+                val known = setOf("object_not_found", "object_hidden", "mesh_required", "vertex_index_out_of_range",
+                    "invalid_vertex_position", "vertex_memory_budget", "scene_mesh_limit", "vertex_render_failed")
+                respond(error(failure.message?.takeIf { it in known } ?: "invalid_vertex_request"))
+            }
             return
         }
         if(type=="query_origin" || type=="transform_edit"){
@@ -263,6 +348,7 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
                     }
                 }.start()
             }
+            val viewport = currentViewport() ?: return respond(error("viewport_unavailable"))
             if(spec==null) viewport.captureViewport(done) else viewport.captureObservation(spec,done)
             return
         }
@@ -285,6 +371,8 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
                     .put("scene", JSONObject().put("object_count", scene.objects.size).put("mesh_vertex_count", vertices).put("mesh_index_count", indices))
                     .put("last_script", lastScriptDiagnostic)
                     .put("last_spatial",lastSpatialDiagnostic)
+                    .put("connection",JSONObject().put("last_disconnect_reason",lastDisconnectReason)
+                        .put("last_disconnect_at_ms",lastDisconnectAt).put("retry_seconds",retrySeconds))
                     .put("retained_mesh_bytes",handler.retainedMeshBytes())
                     .put("fps", JSONObject().put("status", "unknown").put("reason", "not_sampled")))
                 respond(response.toString())
@@ -347,7 +435,7 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
                 respond(JSONObject().put("id", id).put("ok", true).put("result", JSONObject()
                     .put("app_version", activity.packageManager.getPackageInfo(activity.packageName,0).versionName).put("limit_settings_version",1).put("limit_settings",limitCapabilities(limits))
                     .put("enabled", developer.getBoolean("remote_scripts_enabled", false))
-                    .put("language", "javascript").put("api", "model.mesh,list,get,setTransform,setMaterial,setParent,setVisible,rename,delete,output").put("api_version", 7).put("hierarchy_functions", JSONObject().put("setParent(childId,parentIdOrNull)", "keep-world; rejects cycle, singular parent and shear").put("setVisible(id,boolean)", "sets local visibility; parent hide propagates")) .put("materials", true).put("material_fields", "baseColor[rgba],metallic,roughness,emissive[rgb]").put("batch_scripts", true).put("saved_scripts", true).put("update_scripts", true).put("replace_scripts", true).put("delete_scripts", true).put("code_bytes", ScriptRuntime.MAX_CODE_BYTES).put("script_upload_version", 2).put("script_upload_max_payload_bytes", ScriptUpload.MAX_BYTES).put("large_run_version", 1).put("max_changes", ScriptLimits.CHANGES).put("max_meshes", ScriptLimits.MESHES).put("max_vertices", ScriptLimits.VERTICES).put("max_indices", ScriptLimits.INDICES).put("max_targets", ScriptLimits.TARGETS).put("max_batch_codes", ScriptLimits.BATCH).put("runtime_heap_bytes", runtimeHeap()).put("runtime_heap_ceiling_bytes", ScriptLimits.QUICKJS).put("result_budget_bytes", resultBudget()).put("execution_timeout_ms", ScriptLimits.EVALUATE_MS).put("packed_geometry", true).put("result_counts", true).put("mesh_origin_center", true).put("snapshot_upload_version", 1).put("snapshot_bytes", ScriptResultParser.MAX_SNAPSHOT_BYTES).put("snapshot_transport_bytes", ScriptResultTransfer.MAX_BYTES).put("snapshot_chunk_bytes", ScriptResultTransfer.CHUNK_BYTES).put("snapshot_budget_bytes", snapshotBudget()).put("snapshot_scope", true).put("snapshot_empty", true).put("snapshot_fields", true).put("result_bytes", ScriptResultTransfer.MAX_BYTES).put("result_chunk_bytes", ScriptResultTransfer.CHUNK_BYTES).put("capture_viewport", true).put("origin_pivot_version",1).put("spatial_query_version",1).put("group_api_version",1).put("flat_vertices",true).put("partial_material",true).put("mesh_counts",true).put("observation_version",1).put("capture_max_dimension",2048).put("capture_max_bytes",2097152)
+                    .put("language", "javascript").put("api", "model.mesh,list,get,setTransform,setMaterial,setParent,setVisible,rename,delete,output").put("api_version", 7).put("hierarchy_functions", JSONObject().put("setParent(childId,parentIdOrNull)", "keep-world; rejects cycle, singular parent and shear").put("setVisible(id,boolean)", "sets local visibility; parent hide propagates")) .put("materials", true).put("material_fields", "baseColor[rgba],metallic,roughness,emissive[rgb]").put("batch_scripts", true).put("saved_scripts", true).put("update_scripts", true).put("replace_scripts", true).put("delete_scripts", true).put("code_bytes", ScriptRuntime.MAX_CODE_BYTES).put("script_upload_version", 2).put("script_upload_max_payload_bytes", ScriptUpload.MAX_BYTES).put("large_run_version", 1).put("max_changes", ScriptLimits.CHANGES).put("max_meshes", ScriptLimits.MESHES).put("max_vertices", ScriptLimits.VERTICES).put("max_indices", ScriptLimits.INDICES).put("max_targets", ScriptLimits.TARGETS).put("max_batch_codes", ScriptLimits.BATCH).put("runtime_heap_bytes", runtimeHeap()).put("runtime_heap_ceiling_bytes", ScriptLimits.QUICKJS).put("result_budget_bytes", resultBudget()).put("execution_timeout_ms", ScriptLimits.EVALUATE_MS).put("packed_geometry", true).put("result_counts", true).put("mesh_origin_center", true).put("snapshot_upload_version", 1).put("snapshot_bytes", ScriptResultParser.MAX_SNAPSHOT_BYTES).put("snapshot_transport_bytes", ScriptResultTransfer.MAX_BYTES).put("snapshot_chunk_bytes", ScriptResultTransfer.CHUNK_BYTES).put("snapshot_budget_bytes", snapshotBudget()).put("snapshot_scope", true).put("snapshot_empty", true).put("snapshot_fields", true).put("result_bytes", ScriptResultTransfer.MAX_BYTES).put("result_chunk_bytes", ScriptResultTransfer.CHUNK_BYTES).put("capture_viewport", true).put("viewport_attached",currentViewport()!=null).put("timeline_version",3).put("scene_detail_version",1).put("vertex_edit_version",1).put("origin_pivot_version",1).put("spatial_query_version",1).put("group_api_version",1).put("flat_vertices",true).put("partial_material",true).put("mesh_counts",true).put("observation_version",1).put("capture_max_dimension",2048).put("capture_max_bytes",2097152)
                     .put("structured_errors", JSONObject().put("status", "supported").put("message_max_chars", 240).put("raw_source_or_stack", false).put("unknown_fields", "null"))
                     .put("diagnostics", JSONObject().put("status", "supported").put("fps", "unknown").put("isolated_process_heap", "unknown"))
                     .put("local_glb_import", JSONObject().put("status", "supported").put("max_file_bytes", GlbImporter.MAX_FILE_BYTES).put("max_vertices", GlbImporter.MAX_VERTICES).put("max_indices", GlbImporter.MAX_INDICES).put("max_primitives", GlbImporter.MAX_PRIMITIVES).put("streaming", false).put("cancel", true))).toString())
@@ -503,7 +591,7 @@ class RemoteConnection(private val activity: Activity, private val handler: Remo
             if (!active || socket !== ws || System.currentTimeMillis() >= deadline) { respond(error("expired")); return }
             try {
                 val scene = handler.execute(command)
-                refresh()
+                if(command !is RemoteCommand.GetScene)refresh()
                 if(scene.objects.size>1000){respond(error(if(command is RemoteCommand.GetScene)"scene_response_too_large" else "legacy_edit_applied_response_too_large"));return}
                 val response=JSONObject().put("id", id).put("ok", true).put("scene", JSONObject(store.encodeRemote(scene))).toString()
                 if(response.toByteArray(Charsets.UTF_8).size>30000){respond(error(if(command is RemoteCommand.GetScene)"scene_response_too_large" else "legacy_edit_applied_response_too_large"));return}

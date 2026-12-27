@@ -10,6 +10,12 @@ sealed interface RemoteCommand {
 /** Call only on the UI thread, the same thread that owns SceneController. */
 class RemoteCommandHandler(private val controller: SceneController) {
     fun getScene() = controller.getScene()
+    internal fun moveVertex(id: String, index: Int, point: Vec3, budget: Long, refresh: () -> Unit) =
+        controller.moveVertex(id, index, point, budget, refresh)
+
+    internal fun editSceneDetails(command: String, params: org.json.JSONObject, budget: Long, refresh: () -> Unit) =
+        RemoteSceneDetails.edit(controller, command, params, budget, refresh)
+
     internal fun resetOrigin(id:String,mode:OriginMode,point:Vec3?,budget:Long)=controller.resetOrigin(id,mode,point,budget)
     internal fun setPivot(settings:PivotSettings)=controller.setPivot(settings)
     internal fun pivotTransform(ids:Set<String>,axis:Int,mode:GizmoMode,amount:Double,active:String?)=controller.pivotTransform(ids,axis,mode,amount,active)

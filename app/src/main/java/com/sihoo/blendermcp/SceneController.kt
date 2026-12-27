@@ -11,6 +11,21 @@ class SceneController(initial: Scene = Scene()) {
     val canUndo get() = past.isNotEmpty()
     val canRedo get() = future.isNotEmpty()
     fun getScene() = state.scene
+    fun moveKey(original:SceneObject,from:Int,to:Int){
+        require(state.scene.objects.any{it===original}){"장면이 변경되었습니다"}
+        if(from==to)return
+        require(original.keys.none{it.ms==to}){"같은 시점에 키가 있습니다"}
+        require(original.keys.any{it.ms==from})
+        val keys=original.keys.map{if(it.ms==from)it.copy(ms=to) else it}.sortedBy{it.ms}
+        edit(state.copy(scene=SceneEditor.update(state.scene,original.copy(keys=keys))))
+    }
+    fun key(id:String,ms:Int,value:PoseKey?) {
+        val obj=state.scene.objects.first { it.id==id }
+        require(value==null || value.ms==ms)
+        val keys=(obj.keys.filterNot{it.ms==ms}+listOfNotNull(value)).sortedBy{it.ms}
+        require(keys.size<=60001)
+        if(keys!=obj.keys) edit(state.copy(scene=SceneEditor.update(state.scene,obj.copy(keys=keys))))
+    }
     fun setVisibility(id: String, visible: Boolean) {
         edit(state.copy(scene = SceneEditor.setVisibility(state.scene, id, visible)))
     }
@@ -58,7 +73,9 @@ class SceneController(initial: Scene = Scene()) {
             }
         }
         val copiedMetadata=groupCopies.map{(old,new)->new to originalGroups.getValue(old).let{g->SceneGroup(new,g.name,g.parentId?.let{groupCopies[it]})}}.toMap()
-        edit(State(state.scene.copy(objects = state.scene.objects + copies,groups=state.scene.groups+copiedMetadata), copies.last().id, copies.map { it.id }.toSet()))
+        val next = state.scene.copy(objects = state.scene.objects + copies, groups = state.scene.groups + copiedMetadata)
+        next.validateSurfaceBudget()
+        edit(State(next, copies.last().id, copies.map { it.id }.toSet()))
     }
     fun groupSelection(name: String = "새 그룹") {
         if (state.selection.size < 2) return
@@ -89,6 +106,63 @@ class SceneController(initial: Scene = Scene()) {
         val next=OriginPivot.reset(state.scene,id,mode,point,budget)
         edit(state.copy(scene=next))
     }
+    internal fun moveVertex(id: String, index: Int, point: Vec3, budget: Long, refresh: () -> Unit = {}) {
+        val scene = state.scene
+        val (obj, mesh) = vertexMesh(scene, id)
+        val previous = vertexPosition(mesh, index)
+        require(listOf(point.x, point.y, point.z).all { it in -1e6..1e6 }) { "invalid_vertex_position" }
+        if (previous == point) return
+        replaceMesh(obj, mesh, obj.surface, 0, 0, budget, refresh) { mesh.movedVertex(index, point) }
+    }
+
+    internal fun editMeshGeometry(id: String, face: Int, edge: Int?, delta: Vec3?, distance: Double?,
+                                  budget: Long, refresh: () -> Unit) {
+        val (obj, mesh) = vertexMesh(state.scene, id)
+        val indices = faceIndices(mesh, face)
+        if (delta != null) {
+            require(delta.components().all { it in -1e6..1e6 })
+            if (delta == Vec3()) return
+            val moved = if (edge == null) indices else listOf(indices[edge], indices[(edge + 1) % 3])
+            replaceMesh(obj, mesh, obj.surface, 0, 0, budget, refresh) { mesh.movedVertices(moved.distinct(), delta) }
+        } else {
+            require(distance != null && distance in -1e6..1e6 && distance != 0.0)
+            val newUv = indices.mapIndexedNotNull { i, old -> obj.surface.uv[old]?.let { mesh.vertexCount + i to it } }
+            val surface = obj.surface.copy(uv = obj.surface.uv + newUv)
+            replaceMesh(obj, mesh, surface, 3, 18, budget, refresh) { mesh.extrudedFace(face, distance) }
+        }
+    }
+
+    private fun replaceMesh(obj: SceneObject, mesh: TriangleMesh, surface: MeshSurface, extraVertices: Int,
+                            extraIndices: Int, budget: Long, refresh: () -> Unit, build: () -> TriangleMesh) {
+        val scene = state.scene
+        require(mesh.packedBytes + extraVertices * 24L + extraIndices * 4L <= budget) { "vertex_memory_budget" }
+        val meshId = requireNotNull(obj.meshId)
+        val shared = scene.objects.any { it.id != obj.id && it.meshId == meshId }
+        val addedVertices = extraVertices + if (shared) mesh.vertexCount else 0
+        val addedIndices = extraIndices + if (shared) mesh.indexCount else 0
+        require(scene.meshes.values.sumOf { it.vertexCount.toLong() } + addedVertices <= TriangleMesh.MAX_VERTICES &&
+                scene.meshes.values.sumOf { it.indexCount.toLong() } + addedIndices <= TriangleMesh.MAX_INDICES) { "scene_mesh_limit" }
+        val editedId = if (shared) java.util.UUID.randomUUID().toString() else meshId
+        val next = scene.copy(meshes = scene.meshes + (editedId to build()))
+        applyDetailEdit(SceneEditor.update(next, obj.copy(meshId = editedId, surface = surface)), refresh)
+    }
+
+    internal fun applyDetailEdit(scene: Scene, refresh: () -> Unit) {
+        scene.validateSurfaceBudget()
+        val previous = state
+        if (scene == previous.scene) return
+        val undo = history()
+        val redo = redoHistory()
+        edit(previous.copy(scene = scene))
+        try {
+            refresh()
+        } catch (failure: Throwable) {
+            restore(previous, undo, redo)
+            runCatching { refresh() }
+            throw IllegalArgumentException("vertex_render_failed", failure)
+        }
+    }
+
     internal fun pivotTransform(ids:Set<String>,axis:Int,mode:GizmoMode,amount:Double,active:String?,settings:PivotSettings=state.scene.pivot){
         val original=state.scene
         val next=if(mode==GizmoMode.MOVE)BatchTransform.moveWorld(original,ids,axis,amount)

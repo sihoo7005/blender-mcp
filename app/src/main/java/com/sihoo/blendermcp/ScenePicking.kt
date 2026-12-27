@@ -24,16 +24,18 @@ internal object ScenePicking {
         val sy = (1.0 - 2.0 * y / height) * tangent
         val dir = (forward + right * sx + up * sy).normalized()
         val depth = dir.dot(forward)
-        return Ray(target + offset * distance, dir, .1 / depth, 1000.0 / depth)
+        return Ray(target + offset * distance, dir, .1 / depth, CameraNavigation.FAR / depth)
     }
 
-    fun pick(scene: Scene, ray: Ray): String? {
+    fun pick(scene: Scene, ray: Ray): String? = nearestHit(scene, ray)?.first
+
+    fun nearestHit(scene: Scene, ray: Ray): Pair<String, Double>? {
         val matrices = WorldTransforms.calculate(scene)
         val visible = SceneHierarchy.visibleIds(scene)
         return scene.objects.mapNotNull { obj ->
             if (obj.id !in visible) return@mapNotNull null
             hitWithMatrix(obj, ray, obj.meshId?.let { scene.meshes[it] }, matrices.getValue(obj.id))?.let { obj.id to it }
-        }.minByOrNull { it.second }?.first
+        }.minByOrNull { it.second }
     }
 
     internal fun hit(obj: SceneObject, ray: Ray, mesh: TriangleMesh? = null): Double? =

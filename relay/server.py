@@ -165,13 +165,14 @@ def observation_supported(value):
 
 def capture_info(scripts):
     if scripts.get("capture_viewport")!="supported": return {"status":"unknown"}
+    availability={"foreground_only":True,"viewport_attached":scripts.get("viewport_attached")}
     if scripts.get("observation_supported") is True:
-        return {"status":"supported","format":"image/jpeg","max_dimension":2048,"default_max_dimension":640,
+        return {**availability,"status":"supported","format":"image/jpeg","max_dimension":2048,"default_max_dimension":640,
                 "max_bytes":2097152,"max_views":4,"multi_total_bytes":4194304,
-                "actions":["capture","capture_multi"],"views":list(OBSERVATION_VIEWS),
+                "actions":["capture","capture_multi"],"views":list(OBSERVATION_VIEWS) + (["saved"] if scripts.get("scene_details") else []),
                 "params":{"max_dimension":"128..2048","target_ids":"1..256 object IDs or group_id; includes descendants","group_id":"existing group ID","view":"named direction","views":"1..4 unique directions for capture_multi"},
                 "camera":"separate offscreen view; user camera unchanged"}
-    return {"status":"supported","format":"image/jpeg","max_dimension":640}
+    return {**availability,"status":"supported","format":"image/jpeg","max_dimension":640}
 
 def validate_capture_params(action, params):
     allowed={"max_dimension","target_ids","group_id"}|({"view"} if action=="capture" else {"views"})
@@ -184,7 +185,11 @@ def validate_capture_params(action, params):
     if "group_id" in params and (not isinstance(params["group_id"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",params["group_id"])): raise ValueError("invalid_capture_params")
     if action=="capture":
         view=params.get("view","current")
-        if view not in OBSERVATION_VIEWS: raise ValueError("invalid_capture_params")
+        if view == "saved":
+            if "target_ids" in params or "group_id" in params:
+                raise ValueError("invalid_capture_params")
+        elif view not in OBSERVATION_VIEWS:
+            raise ValueError("invalid_capture_params")
         return [view]
     views=params.get("views")
     if not isinstance(views,list) or not 1<=len(views)<=4 or not all(isinstance(v,str) and v in OBSERVATION_VIEWS for v in views) or len(set(views))!=len(views): raise ValueError("invalid_capture_params")
@@ -390,8 +395,15 @@ async def android_script_capabilities():
         version=value.get("app_version")
         version=version if isinstance(version,str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}(?:-dev)?",version) else None
         return {"status": "development_enabled" if value["enabled"] else "development_disabled",
+                "timeline":{"query":"timeline","edit":"timeline_edit","operations":list(TIMELINE_OPS if value["timeline_version"]==3 else TIMELINE_OPS[:-1]),"foreground_only":value["timeline_version"]==1} if type(value.get("timeline_version")) is int and value["timeline_version"] in (1,2,3) else None,
                 "app_version":version,"limit_settings":settings,"observation_supported":observation_supported(value),
                 "spatial_query":{"actions":list(spatial.ACTIONS),"max_vertex_index_visits":2000000,"search_page_candidates_max":50,"bounds":"exact vertex AABB; includes touching; not mesh collision","volume":"signed estimate; watertightness not verified"} if value.get("spatial_query_version")==1 else None,
+                "scene_details":{"query_actions":["mesh_detail","studio"],"edit_actions":{
+                    "mesh_edit":["move_face","move_edge","extrude_face","face_material","uv","texture"],
+                    "studio_edit":["lighting","camera"]},"saved_camera_view":"saved","texture_size_max":64}
+                    if value.get("scene_detail_version")==1 else None,
+                "vertex_edit":{"query_action":"query_scene.vertex","edit_action":"execute_scripts.move_vertex",
+                               "index_base":0,"coordinate_system":"mesh local absolute"} if value.get("vertex_edit_version")==1 else None,
                 "origin_pivot":{"query_actions":["origin","pivot"],"edit_action":"execute_scripts.transform_edit","operations":["reset_origin","set_pivot","transform"],"origin_modes":["mean","bounds","bottom","custom"],"pivot_modes":["median","individual","active","custom"],"scale_amount":"natural log of scale factor, -4..4","coordinate_system":"world Y-up","max_objects":256} if value.get("origin_pivot_version")==1 else None,
                 "groups": {"query_actions":["groups","group_members"],"edit_action":"execute_scripts.group_edit","operations":["create","rename","move","assign","dissolve"],"max_members_per_edit":256} if value.get("group_api_version")==1 else None,
                 "flat_vertices":value.get("flat_vertices") is True,"partial_material":value.get("partial_material") is True,"mesh_counts":value.get("mesh_counts") is True,
@@ -417,6 +429,7 @@ async def android_script_capabilities():
                 "delete_script_action": "execute_scripts.delete_script: script_id, expected_version" if value.get("api_version") in (6, 7) and value.get("delete_scripts") is True else None,
                 "delete_scripts": "supported" if value.get("api_version") in (6, 7) and value.get("delete_scripts") is True else "unknown",
                 "replace_policy": "all existing owned generated IDs; manual edits may be overwritten; IDs change" if value.get("api_version") in (6, 7) and value.get("replace_scripts") is True else "unknown",
+                "viewport_attached":value.get("viewport_attached") if type(value.get("viewport_attached")) is bool else None,
                 "capture_viewport": "supported" if value.get("capture_viewport") is True else "unknown",
                 "diagnostics": value.get("diagnostics") if isinstance(value.get("diagnostics"), dict) else {"status": "unknown"},
                 "structured_errors": value.get("structured_errors") if isinstance(value.get("structured_errors"), dict) else {"status": "unknown"},
@@ -511,6 +524,40 @@ def valid_script_query(data, query):
         return False
 
 
+TIMELINE_OPS = ("play","pause","seek","save","restore","reset","configure","key","delete_key","physics")
+def valid_timeline(p, editing):
+    import math
+    def number(x):
+        return type(x) in (int,float) and abs(x)<=1e30 and math.isfinite(x)
+    if "object_id" in p and (not isinstance(p["object_id"],str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}",p["object_id"])):
+        return False
+    if not editing:
+        return set(p)<= {"object_id"}
+    op=p.get("op")
+    if op not in TIMELINE_OPS:
+        return False
+    fields=set(p)-{"op"}
+    if "ms" in p and (type(p["ms"]) is not int or not 0<=p["ms"]<=2147483647):
+        return False
+    if op in ("play","pause","save","reset"):
+        return not fields
+    if op in ("seek","restore"):
+        return fields=={"ms"}
+    if op=="physics":
+        extra=fields-{"object_id","enabled"}
+        return ("object_id" in p and type(p.get("enabled")) is bool
+                and (p["enabled"] or not extra) and extra<={"force_n","velocity_m_s"}
+                and all(isinstance(p[k],list) and len(p[k])==3 and
+                        all(number(v) and abs(v)<=1e6 for v in p[k]) for k in extra))
+    if op=="configure":
+        if ("mass_kg" in p)!=("object_id" in p): return False
+        return bool(fields) and fields<={"gravity_y","hz","object_id","mass_kg"} and number(p.get("gravity_y",0)) and number(p.get("mass_kg",1)) and p.get("mass_kg",1)>=1e-9 and abs(p.get("gravity_y",0))<=1e6 and type(p.get("hz",120)) is int and p.get("hz",120) in (60,120,240,480)
+    if not {"object_id","ms"}<=fields: return False
+    extra=fields-{"object_id","ms"}
+    if op=="delete_key": return not extra
+    return extra<={"position","rotation","scale"} and all(isinstance(p[k],list) and len(p[k])==3 and all(number(v) and (k!="scale" or v>0) for v in p[k]) for k in extra)
+
+
 async def generic_tool(tool: str, request: dict | None) -> CallToolResult:
     global selected_device
     parsed, error = parse_request(tool, request)
@@ -541,7 +588,7 @@ async def generic_tool(tool: str, request: dict | None) -> CallToolResult:
                                                             "request_timeout_seconds": 40, "script_request_timeout_seconds": 110}},
                 "android": {"execute_scripts": scripts, "capture_viewport": capture_info(scripts)},
                 "device_selection": {"list": {"action":"list_devices"}, "select": {"action":"select_device","params":{"device_id":"ID from list_devices"}}, "scope":"relay_process", "requires_online":True},
-                "scene_query": {"actions": ["summary", "list"] + (["groups","group_members"] if scripts.get("groups") else []) + (["origin","pivot"] if scripts.get("origin_pivot") else []) + (list(spatial.ACTIONS) if scripts.get("spatial_query") else []), "list_params": ["offset", "primitive", "fields"], "limit_max": 50, "guidance": "Start with summary, request only required fields/pages; full scene only when necessary."},
+                "scene_query": {"actions": ["summary", "list"] + (["timeline"] if scripts.get("timeline") else []) + (["groups","group_members"] if scripts.get("groups") else []) + (["origin","pivot"] if scripts.get("origin_pivot") else []) + (list(spatial.ACTIONS) if scripts.get("spatial_query") else []) + (["vertex"] if scripts.get("vertex_edit") else []) + (["mesh_detail","studio"] if scripts.get("scene_details") else []), "list_params": ["offset", "primitive", "fields"], "limit_max": 50, "guidance": "Start with summary, request only required fields/pages; full scene only when necessary."},
                 "legacy_tools": ["get_scene", "create_object", "set_transform", "delete_object"]}})
         if action == "domain" and set(params) == {"domain"}:
             if params["domain"] == "android":
@@ -621,6 +668,80 @@ async def generic_tool(tool: str, request: dict | None) -> CallToolResult:
         except (ValueError, TypeError, UnicodeError, KeyError):
             return failure("invalid_device_response", "Invalid script query result")
         return result({"status": "completed", "result": data})
+    if (tool,action) in (("query_scene","timeline"),("execute_scripts","timeline_edit")):
+        if operation_id is not None or not valid_timeline(params,tool=="execute_scripts"):
+            return failure("invalid_timeline_request","Invalid timeline parameters")
+        try:
+            data=await invoke(action,params,"result")
+            if not isinstance(data,dict) or type(data.get("ms")) is not int or type(data.get("playing")) is not bool:
+                return failure("invalid_device_response","Invalid timeline response",outcome="unknown")
+            return result({"status":"completed","result":data})
+        except RuntimeError as exc:
+            code=str(exc)
+            known={"device_offline","device_selection_required","selected_device_revoked","editor_unavailable","object_not_found","physics_requires_unkeyed_root","scripts_disabled","invalid_timeline_request","sandbox_busy","too_many_requests","invalid_command"}
+            return failure(code if code in known else "device_error","Timeline command failed",outcome="not_applied" if code in known else "unknown")
+    if (tool, action) in {("query_scene", "mesh_detail"), ("query_scene", "studio"),
+                          ("execute_scripts", "mesh_edit"), ("execute_scripts", "studio_edit")}:
+        editing = tool == "execute_scripts"
+        if operation_id is not None:
+            return failure("unsupported", "Operation tracking is not available for these edits")
+        if action == "mesh_detail" and set(params) == {"object_id"}:
+            params = {**params, "offset": 0, "limit": 24}
+        try:
+            if len(json.dumps(params, allow_nan=False, ensure_ascii=False).encode("utf-8")) > 30000:
+                return failure("invalid_request", "Scene details request exceeds device frame budget")
+            data = await invoke(action, params, "result")
+            if not isinstance(data, dict):
+                raise TypeError()
+            return result({"status": "completed", "result": data})
+        except RuntimeError as exc:
+            code = str(exc)
+            rejected = {"object_not_found", "object_hidden", "mesh_required", "face_index_out_of_range",
+                        "vertex_memory_budget", "scene_mesh_limit", "vertex_render_failed", "degenerate_face",
+                        "surface_budget", "invalid_scene_detail_request", "device_offline", "device_selection_required",
+                        "selected_device_revoked", "scripts_disabled", "sandbox_busy", "expired", "too_many_requests"}
+            if code == "invalid_command":
+                return failure("unsupported", "Connected app does not support scene details")
+            return failure(code if code in rejected else "scene_detail_failed", "Scene detail request failed",
+                           outcome="unknown" if editing and code not in rejected else "not_applied")
+        except (ValueError, TypeError, KeyError):
+            return failure("invalid_scene_detail_request", "Invalid scene detail request or device response",
+                           outcome="unknown" if editing else "not_applied")
+    if (tool, action) in {("query_scene", "vertex"), ("execute_scripts", "move_vertex")}:
+        moving = action == "move_vertex"
+        fields = {"object_id", "vertex_index"}
+        object_id = params.get("object_id")
+        index = params.get("vertex_index")
+        def valid_position(position):
+            return (isinstance(position, list) and len(position) == 3
+                    and all(type(value) in (int, float) and -1e6 <= value <= 1e6 for value in position))
+        if (set(params) != fields | ({"position"} if moving else set())
+                or not isinstance(object_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", object_id)
+                or type(index) is not int or not 0 <= index < 1_000_000
+                or (moving and not valid_position(params["position"]))):
+            return failure("invalid_request", "Invalid vertex parameters")
+        if operation_id is not None:
+            return failure("unsupported", "Operation tracking is not available for vertex edits")
+        try:
+            data = await invoke("move_vertex" if moving else "query_vertex", params, "result")
+            if (not isinstance(data, dict) or set(data) != fields | {"position", "vertex_count"}
+                    or data["object_id"] != object_id or type(data["vertex_index"]) is not int
+                    or data["vertex_index"] != index or type(data["vertex_count"]) is not int
+                    or not index < data["vertex_count"] <= 1_000_000 or not valid_position(data["position"])):
+                raise ValueError()
+            return result({"status": "completed", "result": data})
+        except RuntimeError as exc:
+            code = str(exc)
+            rejected = {"object_not_found", "object_hidden", "mesh_required", "vertex_index_out_of_range",
+                        "invalid_vertex_position", "vertex_memory_budget", "scene_mesh_limit", "invalid_vertex_request",
+                        "vertex_render_failed", "device_offline", "device_selection_required", "selected_device_revoked",
+                        "scripts_disabled", "sandbox_busy", "expired"}
+            if code == "invalid_command":
+                return failure("unsupported", "Connected app does not support vertex editing")
+            return failure(code if code in rejected else "vertex_request_failed", "Vertex request failed",
+                           outcome="unknown" if moving and code not in rejected else "not_applied")
+        except (ValueError, TypeError, KeyError):
+            return failure("invalid_device_response", "Invalid vertex response", outcome="unknown" if moving else "not_applied")
     if tool == "execute_scripts":
         if action == "transform_edit":
             if operation_id is not None: return failure("unsupported","Operation tracking is not available for transform edits")
@@ -818,6 +939,8 @@ async def generic_tool(tool: str, request: dict | None) -> CallToolResult:
             session=target_device()
             if params or action=="capture_multi":
                 caps=await asyncio.wait_for(invoke("script_capabilities",{},"result",target_id=session[0]),timeout=3)
+                if "saved" in views and (not isinstance(caps, dict) or caps.get("scene_detail_version") != 1):
+                    return failure("unsupported","This app does not support saved cameras")
                 if not observation_supported(caps) or devices.get(session[0],(None,))[0] is not session[1]:
                     return failure("unsupported","This app does not support extended observation; use empty params or update the app")
             images=[]; total=0
@@ -831,7 +954,8 @@ async def generic_tool(tool: str, request: dict | None) -> CallToolResult:
             return CallToolResult(content=images)
         except (RuntimeError,ValueError,KeyError,TypeError,asyncio.TimeoutError) as exc:
             code=str(exc) if isinstance(exc,(RuntimeError,ValueError)) else "capture_failed"
-            allowed={"device_offline","device_selection_required","selected_device_revoked","too_many_requests","capture_timeout","capture_unavailable","capture_busy","capture_failed","capture_too_large","invalid_chunk","invalid_chunk_order","invalid_image","invalid_dimensions","invalid_capture_result","device_disconnected_outcome_unknown","invalid_command","capture_target_not_found","capture_target_not_visible","capture_memory_budget"}
+            allowed={"device_offline","device_selection_required","selected_device_revoked","too_many_requests","capture_timeout","capture_unavailable","viewport_unavailable","capture_busy","capture_failed","capture_too_large","invalid_chunk","invalid_chunk_order","invalid_image","invalid_dimensions","invalid_capture_result","device_disconnected_outcome_unknown","invalid_command","capture_target_not_found","capture_target_not_visible","capture_camera_not_found","capture_memory_budget"}
+            if code=="viewport_unavailable": return failure(code,"Viewport capture requires an active editor display")
             if code=="invalid_command": return failure("unsupported","Connected app does not support viewport capture")
             if code not in allowed: code="capture_failed"
             return failure(code,"Viewport capture failed")
@@ -933,12 +1057,12 @@ async def get_capabilities(request: dict | None = None) -> CallToolResult:
 
 @mcp.tool()
 async def execute_scripts(request: dict | None = None) -> CallToolResult:
-    """Run JavaScript on the selected enabled Android device. request={action:run, params:{code, target_ids?}} or codes (up to device limit). Optional return_ids=true returns bounded ID previews and full counts on supported apps. Omit target_ids for whole scene; provide only needed existing IDs for scoped read/edit; [] for creation-only if capability supports it. Use action group_edit with params.action=create/rename/move/assign/dissolve or transform_edit with params.action=reset_origin/set_pivot/transform on supported apps. Large scenes are not inherently invalid. Use model.output for concise results. Check get_capabilities for limits."""
+    """Run JavaScript on the selected enabled Android device. request={action:run, params:{code, target_ids?}} or codes (up to device limit). Optional return_ids=true returns bounded ID previews and full counts on supported apps. Omit target_ids for whole scene; provide only needed existing IDs for scoped read/edit; [] for creation-only if capability supports it. Use action group_edit with params.action=create/rename/move/assign/dissolve or transform_edit with params.action=reset_origin/set_pivot/transform on supported apps. Use move_vertex for a single vertex. On supported devices use mesh_edit for face, edge, material, UV and texture operations, and studio_edit for lighting and the saved camera. Large scenes are not inherently invalid. Use model.output for concise results. Check get_capabilities for limits."""
     return await generic_tool("execute_scripts", request)
 
 @mcp.tool()
 async def query_scene(request: dict | None = None) -> CallToolResult:
-    """Start with summary; list only necessary pages and fields. request={action:list, params:{offset, primitive?, fields?:[id,name,...]}, limit:1..50}. Full metadata only when necessary. The device paginates when supported. Supported apps: groups and group_members (params.group_id), paged by offset and limit; origin (params.object_id) and pivot."""
+    """Start with summary; list only necessary pages and fields. request={action:list, params:{offset, primitive?, fields?:[id,name,...]}, limit:1..50}. Full metadata only when necessary. The device paginates when supported. Supported apps: groups and group_members (params.group_id), paged by offset and limit; origin (params.object_id), pivot, vertex (params.object_id and vertex_index), mesh_detail (object_id and optional paired offset and limit), and studio (lighting and saved camera)."""
     return await generic_tool("query_scene", request)
 
 @mcp.tool()
@@ -1005,8 +1129,16 @@ async def socket_endpoint(ws: WebSocket):
     auth = ws.headers.get("authorization", "")
     token = auth[7:] if auth.startswith("Bearer ") else ""
     device_id = state.resolve(token)
-    if ws.headers.get("origin") or device_id is None or device_id in devices:
+    if ws.headers.get("origin") or device_id is None:
         await ws.close(code=1008); return
+    if device_id in devices:
+        # A stale socket can survive a network handover. A 403 would disable retries.
+        if "websocket.http.response" in ws.scope.get("extensions", {}) and hasattr(ws, "send_denial_response"):
+            await ws.send_denial_response(JSONResponse({"error":"device_already_connected"},status_code=409))
+        else:
+            await ws.accept()
+            await ws.close(code=1013)
+        return
     devices[device_id] = (ws, token)
     async def watch_revocation():
         while True:
@@ -1033,6 +1165,7 @@ async def socket_endpoint(ws: WebSocket):
                             capture.append(reply)
                         elif reply.get("ok") is False:
                             code = reply.get("error", "capture_failed")
+                            if isinstance(code,dict): code=code.get("code")
                             item[2].set_exception(RuntimeError(code if isinstance(code, str) else "capture_failed"))
                         elif reply.get("ok") is True:
                             item[2].set_result(capture.finish(reply))
